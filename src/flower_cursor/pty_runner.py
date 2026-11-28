@@ -168,7 +168,10 @@ def run(
       # flower needs it. What the child asked for is what `on_visibility`
       # is told, so the flower can leave the caret to a program drawing
       # its own.
-      if hide_cursor and event.visible:
+      # The answer rides in the same write as the request: written after it,
+      # Kitty or Ghostty can draw a frame between the two, and the native
+      # block caret flashes under the flower.
+      if hide_cursor and event.visible and not output_arbiter.follow(CURSOR_HIDE):
         pending_reassert.append(CURSOR_HIDE)
       if on_visibility is not None:
         on_visibility(event.visible)

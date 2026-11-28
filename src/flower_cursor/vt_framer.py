@@ -122,6 +122,7 @@ class VTFramer:
     # event per byte; anything a sequence says beyond its first event waits
     # here until `feed` has somewhere to report it.
     self._extra_events: deque[Event] = deque()
+    self._consumed = 0
 
   @property
   def at_boundary(self) -> bool:
@@ -137,10 +138,20 @@ class VTFramer:
     """Forget an unfinished upload without emitting anything into the stream."""
     self._graphics_transfer = False
 
+  @property
+  def consumed(self) -> int:
+    """How much of the data being fed has been parsed.
+
+    While an event is being reported this is where its sequence ends in that
+    data, which is where anything meant to follow the sequence belongs.
+    """
+    return self._consumed
+
   def feed(self, data: bytes, on_event: Callable[[Event], object] | None = None) -> None:
     """Advance the parser over *data*, reporting events as they dispatch."""
-    for byte in data:
+    for index, byte in enumerate(data):
       event = self._consume(byte)
+      self._consumed = index + 1
       if on_event is None:
         self._extra_events.clear()
         continue

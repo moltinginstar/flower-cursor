@@ -8,7 +8,7 @@ from PIL import Image
 
 from flower_cursor.kitty_graphics import place_image, transmit_png
 from flower_cursor.output_arbiter import OutputArbiter
-from flower_cursor.vt_framer import AltScreenChange, DeviceStatusQuery
+from flower_cursor.vt_framer import AltScreenChange, CursorVisibility, DeviceStatusQuery
 
 
 def _png() -> bytes:
@@ -197,3 +197,65 @@ def test_stream_events_reach_the_runtime() -> None:
     AltScreenChange(active=True),
     DeviceStatusQuery(parameter=6, private=False),
   ]
+
+
+_HERDR_FRAME_END = b"\x1b[3;36H\x1b[?25h\x1b[?2026l\x1b[3;36H\x1b[?25h"
+
+
+def _hide_behind_shows(arbiter: OutputArbiter, answers: list[bool]):
+  def listener(event: object) -> None:
+    if isinstance(event, CursorVisibility) and event.visible:
+      answers.append(arbiter.follow(b"\x1b[?25l"))
+
+  return listener
+
+
+def test_bytes_that_follow_a_sequence_go_out_in_the_same_write() -> None:
+  writes: list[bytes] = []
+  answers: list[bool] = []
+  arbiter = OutputArbiter(writes.append)
+  arbiter.add_listener(_hide_behind_shows(arbiter, answers))
+
+  arbiter.feed_child(b"\x1b[?2026h" + _HERDR_FRAME_END)
+
+  # Inside the synchronized update the caret is hidden again before the
+  # frame is presented; after it, the hide still shares the show's write.
+  assert answers == [True, True]
+  assert writes == [b"\x1b[?2026h\x1b[3;36H\x1b[?25h\x1b[?25l\x1b[?2026l\x1b[3;36H\x1b[?25h\x1b[?25l"]
+
+
+def test_a_sequence_split_across_reads_is_followed_where_it_ends() -> None:
+  writes: list[bytes] = []
+  answers: list[bool] = []
+  arbiter = OutputArbiter(writes.append)
+  arbiter.add_listener(_hide_behind_shows(arbiter, answers))
+
+  arbiter.feed_child(b"x\x1b[?2")
+  arbiter.feed_child(b"5hy")
+
+  assert answers == [True]
+  assert writes == [b"x\x1b[?2", b"5h\x1b[?25ly"]
+
+
+def test_nothing_can_follow_outside_a_dispatch() -> None:
+  writes: list[bytes] = []
+  arbiter = OutputArbiter(writes.append)
+  arbiter.feed_child(b"\x1b[?25h")
+
+  assert arbiter.follow(b"\x1b[?25l") is False
+  assert writes == [b"\x1b[?25h"]
+
+
+def test_nothing_follows_a_sequence_inside_an_upload() -> None:
+  writes: list[bytes] = []
+  answers: list[bool] = []
+  arbiter = OutputArbiter(writes.append)
+  arbiter.add_listener(_hide_behind_shows(arbiter, answers))
+  chunks: list[bytes] = []
+  transmit_png(b"x" * 4096, image_id=3, write=chunks.append)
+  first = chunks[0]
+
+  arbiter.feed_child(first + b"\x1b[?25h")
+
+  assert answers == [False]
+  assert writes == [first + b"\x1b[?25h"]

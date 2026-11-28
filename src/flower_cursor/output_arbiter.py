@@ -39,6 +39,11 @@ class OutputArbiter:
       self._listeners.append(on_event)
     self._framer = VTFramer()
     self._transfer_since: float | None = None
+    # The child chunk being dispatched, how much of it is already spliced
+    # into the outgoing bytes, and those bytes; `follow` adds to them.
+    self._chunk: bytes | None = None
+    self._spliced = 0
+    self._outgoing = bytearray()
 
   def add_listener(self, listener: Callable[[Event], object]) -> None:
     """Subscribe to the sequences the framer recognizes in the child stream."""
@@ -68,11 +73,38 @@ class OutputArbiter:
       raise RuntimeError("cannot write in the middle of a child escape sequence")
     self._write(data)
 
+  def follow(self, data: bytes) -> bool:
+    """Send runner bytes right behind the child sequence being reported.
+
+    Only a listener can do this, while its event is being dispatched. The
+    bytes go out in the same write as the child's sequence, so a terminal that
+    is handed the child's caret, say, is handed ours back before it can draw a
+    frame in between; inside a synchronized update they land in the same
+    frame. Returns False when nothing can be placed there (no event is being
+    dispatched, or the sequence sits inside an upload), and the caller writes
+    the bytes later instead.
+    """
+    if self._chunk is None or not self._framer.at_boundary:
+      return False
+    end = self._framer.consumed
+    self._outgoing += self._chunk[self._spliced : end]
+    self._outgoing += data
+    self._spliced = end
+    return True
+
   def feed_child(self, data: bytes) -> None:
     """Forward child bytes immediately, tracking where its sequences end."""
     if not data:
       return
-    self._framer.feed(data, self._dispatch)
+    self._chunk, self._spliced, self._outgoing = data, 0, bytearray()
+    try:
+      self._framer.feed(data, self._dispatch)
+    finally:
+      self._chunk = None
+    if self._outgoing:
+      self._outgoing += data[self._spliced :]
+      data = bytes(self._outgoing)
+    self._outgoing = bytearray()
     self._write(data)
     self._track_transfer()
 
