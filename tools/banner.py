@@ -42,12 +42,14 @@ GLOW = (27, 31, 44)
 MUTED = (118, 124, 142)
 CREAM = (244, 238, 226)
 FONT = (Path.home() / "Library/Fonts/IosevkaSS14.ttc", "Iosevka Term SS14", "Bold Extended")
-FONT_SIZE = 58
+FONT_SIZE = 40
 # Distance between neighboring roots, in frame widths: the frames overlap,
 # since each canvas has room for petals to fall in.
 SPACING = 0.29
-# Between the lowest root and the top of the slug, in banner pixels.
-GAP = 72
+# Between the slug's ink and the bottom edge, in banner pixels.
+BOTTOM = 40
+# The row's ink width, in banner pixels.
+ROW_WIDTH = 945
 # The landed bee, wings folded, facing the viewer: what a rest settles into.
 BEE_POSE = 15
 # The layered runtime's bee is this fraction of the flower frame.
@@ -187,21 +189,19 @@ def compose(frame: tuple[int, int], scale: int) -> Image.Image:
   left, top, right, bottom = face.getbbox(slug)
   size = (WIDTH * scale, HEIGHT * scale)
   # The row's ink is not proportional to its frames, so measure it once at a
-  # trial size and scale frames and spacing together to the slug's width.
+  # trial size and scale frames and spacing together to ROW_WIDTH.
   trial, _ = row(frame, scale, (size[0] * 2, size[1] * 2))
   ink = trial.getchannel("A").getbbox()
-  fit = scale * (right - left) / (ink[2] - ink[0])
-  flowers, baseline = row(frame, fit, size)
+  fit = scale * ROW_WIDTH * scale / (ink[2] - ink[0])
+  flowers, _ = row(frame, fit, size)
   ink = flowers.getchannel("A").getbbox()
 
-  # Center the row and the slug as one block.
-  block = (baseline - ink[1]) + GAP * scale + (bottom - top)
-  shift = (size[1] - block) / 2 - ink[1]
+  # The row's ink in the middle of the banner, the slug near the bottom edge.
   banner = backdrop(scale)
-  place(banner, flowers, (size[0] - (right - left)) / 2 - ink[0], shift)
+  place(banner, flowers, (size[0] - (ink[2] - ink[0])) / 2 - ink[0], (size[1] - (ink[3] - ink[1])) / 2 - ink[1])
   text = (size[0] - (right - left)) / 2 - left
   draw = ImageDraw.Draw(banner)
-  y = baseline + shift + GAP * scale - top
+  y = size[1] - BOTTOM * scale - bottom
   draw.text((text, y), SLUG[0], font=face, fill=MUTED)
   draw.text((text + face.getlength(SLUG[0]), y), SLUG[1], font=face, fill=CREAM)
   return banner
