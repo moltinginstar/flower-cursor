@@ -186,7 +186,7 @@ def backdrop(scale: int) -> Image.Image:
 def compose(frame: tuple[int, int], scale: int) -> Image.Image:
   face = font(FONT_SIZE * scale)
   slug = "".join(SLUG)
-  left, top, right, bottom = face.getbbox(slug)
+  left, _, right, bottom = face.getbbox(slug)
   size = (WIDTH * scale, HEIGHT * scale)
   # The row's ink is not proportional to its frames, so measure it once at a
   # trial size and scale frames and spacing together to ROW_WIDTH.
