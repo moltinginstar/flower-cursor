@@ -111,6 +111,12 @@ def test_a_command_that_places_nothing_asks_for_no_clearing() -> None:
   assert feed(tracker(), b"30;1").take_suppression() == b""
 
 
+def test_removing_cursors_leaves_kitty_with_nothing_to_clear() -> None:
+  target = feed(tracker(), b"2;2:1:1")
+  target.take_suppression()
+  assert not feed(target, b"0;4").suppression_due
+
+
 @pytest.mark.parametrize(
   "event",
   [

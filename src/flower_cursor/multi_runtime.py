@@ -7,12 +7,17 @@ so the single-cursor path doesn't have to know about them.
 Beyond `independent_limit` simultaneous cursors the per-cursor runtimes are
 dropped and the primary flower is stamped at every cursor instead: identical
 copies, which is still a flower at every cursor rather than Kitty's own.
+
+An editor usually declares the caret's own cell along with the rest. That
+cursor keeps its place in the pairing but gets no flower here, because the
+window's primary flower is already on it.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .bee import NoBee
@@ -25,10 +30,67 @@ from .settings import DEFAULT_UNIQUE_FLOWERS as DEFAULT_INDEPENDENT_LIMIT
 # Building a runtime parses the manifest, so a burst of new cursors is spread
 # over a few ticks rather than stalling one of them.
 _BUILDS_PER_TICK = 2
+_PRIMARY = 0
 _COPIES = -1
-# Retiring runtimes keep drawing while they wither, so they need slots of their
-# own that no live runtime can collide with.
-_FIRST_RETIRED_SLOT = -2
+_FIRST_SLOT = 1
+
+
+@dataclass(frozen=True, slots=True)
+class _Grown:
+  """A runtime and the slot its flowers are numbered under.
+
+  The slot is the runtime's for life, whichever cursor it serves and also
+  while it withers, so its flowers keep their Kitty placements throughout.
+  """
+
+  slot: int
+  runtime: LayeredRuntime
+
+
+def _distance(one: CursorCell, other: CursorCell) -> int:
+  # A cursor is far likelier to have moved along its line than off it.
+  return abs(one.row - other.row) * 1000 + abs(one.column - other.column)
+
+
+def _pair(old: tuple[CursorCell, ...], new: tuple[CursorCell, ...]) -> list[int | None]:
+  """Which of *old* each of *new* carries on from, both in screen order.
+
+  Cursors move together and do not overtake each other, so an unchanged
+  number of them pairs off in order, however far they went: a column of
+  cursors going down a line lands on its own neighbors' cells, and pairing
+  by position would leave all but one still and send that one across the
+  block. Only when some came or went is there a question of which, and the
+  answer is the order-preserving pairing that moves the rest the least.
+  """
+  if len(old) == len(new):
+    return list(range(len(new)))
+  if len(old) > len(new):
+    pairs: list[int | None] = [None] * len(new)
+    for index, match in enumerate(_pair(new, old)):
+      if match is not None:
+        pairs[match] = index
+    return pairs
+  # best[j] is the least total distance pairing all of *old* so far within
+  # the first j of *new*; every old cursor has a partner, so skipping is free.
+  best = [0] * (len(new) + 1)
+  taken: list[list[bool]] = []
+  for cell in old:
+    row: list[float] = [math.inf]
+    choice = [False]
+    for index, candidate in enumerate(new):
+      paired = best[index] + _distance(cell, candidate)
+      choice.append(paired < row[index])
+      row.append(min(paired, row[index]))
+    best = row
+    taken.append(choice)
+  pairs = [None] * len(new)
+  column = len(new)
+  for index in range(len(old) - 1, -1, -1):
+    while not taken[index][column]:
+      column -= 1
+    column -= 1
+    pairs[column] = index
+  return pairs
 
 
 class MultiCursorFlowers:
@@ -50,68 +112,102 @@ class MultiCursorFlowers:
     self._garden = garden
     self._limit = independent_limit
     self._build = build
-    self._runtimes: list[LayeredRuntime] = []
-    self._retiring: dict[int, LayeredRuntime] = {}
-    self._retired_slot = _FIRST_RETIRED_SLOT
+    # One place per cell, in the same order: None for the caret's own cursor
+    # and for any whose runtime is still to be built.
     self._cells: tuple[CursorCell, ...] = ()
+    self._grown: list[_Grown | None] = []
+    self._retiring: list[_Grown] = []
+    self._next_slot = _FIRST_SLOT
+    self._caret: CursorCell | None = None
     self._identifiers: dict[tuple[int, int], int] = {}
     self._released: list[int] = []
     self._next_identifier = 1
 
   @property
+  def runtimes(self) -> tuple[LayeredRuntime, ...]:
+    """The runtimes serving a cursor, in screen order."""
+    return tuple(grown.runtime for grown in self._grown if grown is not None)
+
+  @property
+  def _extra(self) -> tuple[CursorCell, ...]:
+    """The declared cursors that need a flower from here: all but the caret's."""
+    return tuple(cell for cell in self._cells if cell != self._caret)
+
+  @property
   def degraded(self) -> bool:
-    return len(self._cells) > self._limit
+    return len(self._extra) > self._limit
 
   def reset(self) -> None:
-    self._runtimes.clear()
+    self._grown.clear()
     self._retiring.clear()
     self._cells = ()
 
   @property
   def animating(self) -> bool:
-    return any(runtime.animating for runtime in (*self._runtimes, *self._retiring.values()))
+    return any(runtime.animating for runtime in (*self.runtimes, *(g.runtime for g in self._retiring)))
 
   def begin_withering(self) -> None:
     """Wither every extra flower, keeping it drawn until it is gone."""
-    for runtime in self._runtimes:
-      self._retire(runtime)
-    self._runtimes.clear()
+    for grown in self._grown:
+      self._retire(grown)
+    self._grown = [None] * len(self._cells)
 
-  def _retire(self, runtime: LayeredRuntime) -> None:
-    runtime.begin_withering()
-    self._retiring[self._retired_slot] = runtime
-    self._retired_slot -= 1
+  def _retire(self, grown: _Grown | None) -> None:
+    if grown is not None:
+      grown.runtime.begin_withering()
+      self._retiring.append(grown)
 
   def advance(self, duration: float) -> None:
     """Carry withering flowers forward without pairing them to cursors."""
     self._advance_retiring(duration)
 
   def _advance_retiring(self, duration: float) -> None:
-    for runtime in self._retiring.values():
-      runtime.update(duration)
-    self._retiring = {s: r for s, r in self._retiring.items() if r.animating}
+    for grown in self._retiring:
+      grown.runtime.update(duration)
+    self._retiring = [grown for grown in self._retiring if grown.runtime.animating]
 
-  def update(self, cells: tuple[CursorCell, ...], duration: float) -> None:
-    self._cells = cells
+  def update(self, cells: tuple[CursorCell, ...], duration: float, caret: CursorCell | None = None) -> None:
+    """Serve *cells*, in screen order, leaving *caret*'s own to the primary."""
     self._advance_retiring(duration)
+    if cells != self._cells:
+      self._follow(cells)
+    self._caret = caret
     if self.degraded:
       # The copies take over at the same cells, so these leave the way
       # every other flower leaves rather than blinking out.
       self.begin_withering()
       return
-    # Cursors are paired to runtimes in screen order, so a block of them
-    # moving together keeps each flower on the same logical cursor.
-    while len(self._runtimes) > len(cells):
-      self._retire(self._runtimes.pop())
-    for _ in range(min(_BUILDS_PER_TICK, len(cells) - len(self._runtimes))):
-      runtime = (
-        self._build(self._manifest) if self._garden is None else self._build(self._manifest, garden=self._garden)
-      )
-      runtime.bee = NoBee()
-      self._runtimes.append(runtime)
-    for runtime, cell in zip(self._runtimes, cells):
-      runtime.move_to(cell)
-      runtime.update(duration)
+    builds = _BUILDS_PER_TICK
+    for index, cell in enumerate(cells):
+      grown = self._grown[index]
+      if cell == caret:
+        self._retire(grown)
+        self._grown[index] = None
+        continue
+      if grown is None:
+        if not builds:
+          continue
+        builds -= 1
+        grown = self._grown[index] = self._grow()
+      grown.runtime.move_to(cell)
+      grown.runtime.update(duration)
+
+  def _grow(self) -> _Grown:
+    runtime = self._build(self._manifest) if self._garden is None else self._build(self._manifest, garden=self._garden)
+    runtime.bee = NoBee()
+    slot, self._next_slot = self._next_slot, self._next_slot + 1
+    return _Grown(slot, runtime)
+
+  def _follow(self, cells: tuple[CursorCell, ...]) -> None:
+    """Carry each runtime over to where its own cursor went."""
+    if any(self._grown):
+      left = dict(enumerate(self._grown))
+      self._grown = [None if old is None else left.pop(old) for old in _pair(self._cells, cells)]
+      for grown in left.values():
+        self._retire(grown)
+    else:
+      self._grown = [None] * len(cells)
+    self._cells = cells
 
   def visuals(self, primary: tuple[FlowerVisual, ...], stamp: int | None) -> tuple[FlowerVisual, ...]:
     """Renumber *primary*'s visuals and append one set per extra cursor.
@@ -121,11 +217,11 @@ class MultiCursorFlowers:
     flowers from one.
     """
     live: set[tuple[int, int]] = set()
-    visuals = [self._renumber(0, visual, live) for visual in primary]
+    visuals = [self._renumber(_PRIMARY, visual, live) for visual in primary]
     if self.degraded:
       source = next((v for v in primary if v.identifier == stamp), None)
       if source is not None:
-        for index, cell in enumerate(self._cells):
+        for index, cell in enumerate(self._extra):
           visuals.append(
             self._renumber(
               _COPIES,
@@ -133,13 +229,10 @@ class MultiCursorFlowers:
               live,
             )
           )
-    else:
-      for slot, runtime in enumerate(self._runtimes, start=1):
-        for visual in runtime.visuals():
-          visuals.append(self._renumber(slot, visual, live))
-    for slot, runtime in self._retiring.items():
-      for visual in runtime.visuals():
-        visuals.append(self._renumber(slot, visual, live))
+    for grown in (*self._grown, *self._retiring):
+      if grown is not None:
+        for visual in grown.runtime.visuals():
+          visuals.append(self._renumber(grown.slot, visual, live))
     for key in set(self._identifiers) - live:
       self._released.append(self._identifiers.pop(key))
     return tuple(visuals)

@@ -37,7 +37,12 @@ class Drawing(Protocol):
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
-  ) -> None: ...
+  ) -> None:
+    """Draw a frame: the caret at *cell*, and the cursors the child declared.
+
+    *cells* may include the caret's own, which has its flower already.
+    """
+    ...
 
   def wants_tick(self) -> bool: ...
 
@@ -170,7 +175,7 @@ class LocalDrawing:
     self.runtime.update(duration)
     visuals = self.runtime.visuals()
     if drawing:
-      self.flowers.update(cells, duration)
+      self.flowers.update(cells, duration, caret=cell)
     else:
       # Nothing is paired to a cursor any more, so the flowers left
       # behind only have to finish leaving.

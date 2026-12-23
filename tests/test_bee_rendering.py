@@ -434,7 +434,7 @@ def test_primary_only_bee_survives_independent_copies_transitions_with_unique_id
     # A transition leaves the flowers it dropped withering on screen; this
     # test counts what is settled, so let them finish going first.
     extras.advance(1.5)
-    for secondary in extras._runtimes:
+    for secondary in extras.runtimes:
       secondary.set_geometry(VIEWPORT, renderer.layout)
       advance(secondary, 15)
       assert not secondary.bee.visible

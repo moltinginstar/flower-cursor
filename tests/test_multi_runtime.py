@@ -106,3 +106,87 @@ def test_a_screen_reset_drops_every_extra_flower() -> None:
   settle(flowers, cells(3))
   flowers.reset()
   assert flowers.visuals((), None) == ()
+
+
+def column(*rows: int, at: int = 5) -> tuple[CursorCell, ...]:
+  return tuple(CursorCell(row=row, column=at) for row in rows)
+
+
+def serving(flowers: MultiCursorFlowers) -> dict[CursorCell, int]:
+  """Which runtime is on each cursor."""
+  return {cell: grown.slot for cell, grown in zip(flowers._cells, flowers._grown) if grown is not None}
+
+
+def test_the_carets_own_mark_gets_no_second_flower() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=8)
+  marks = column(1, 2, 3, 4)
+  for _ in range(5):
+    flowers.update(marks, 1 / 60, caret=marks[3])
+  assert {visual.cell for visual in flowers.visuals((), None)} == set(marks[:3])
+
+
+def test_the_carets_own_mark_gets_no_copy_and_does_not_count_against_the_limit() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
+  flowers.update(column(1, 2, 3), 1 / 60, caret=CursorCell(3, 5))
+  assert not flowers.degraded
+  marks = column(1, 2, 3, 4)
+  flowers.update(marks, 1 / 60, caret=marks[3])
+  assert flowers.degraded
+  primary = FlowerVisual(identifier=7, cell=marks[3], pose=None, asset=None)
+  copies = [visual for visual in flowers.visuals((primary,), 7) if visual.appearance is not None]
+  assert [visual.cell for visual in copies] == list(marks[:3])
+
+
+def test_a_block_moving_onto_its_own_cells_keeps_each_flower_on_its_cursor() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=8)
+  before = column(1, 2, 3, 4)
+  for _ in range(5):
+    flowers.update(before, 1 / 60, caret=before[3])
+  slots = serving(flowers)
+  after = column(2, 3, 4, 5)
+  flowers.update(after, 1 / 60, caret=after[3])
+  assert serving(flowers) == {new: slots[old] for old, new in zip(before[:3], after)}
+
+
+def test_the_caret_hopping_between_marks_disturbs_only_the_two_it_hops_between() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=8)
+  marks = column(1, 2, 3, 4)
+  for _ in range(5):
+    flowers.update(marks, 1 / 60, caret=marks[3])
+  slots = serving(flowers)
+  flowers.update(marks, 1 / 60, caret=marks[1])
+  hopped = serving(flowers)
+  assert hopped.keys() == {marks[0], marks[2], marks[3]}
+  assert hopped[marks[0]] == slots[marks[0]]
+  assert hopped[marks[2]] == slots[marks[2]]
+  assert hopped[marks[3]] not in slots.values()
+
+
+def test_a_cursor_added_or_dropped_in_the_middle_leaves_the_others_alone() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=8)
+  settle(flowers, column(1, 5, 9))
+  slots = serving(flowers)
+  settle(flowers, column(1, 3, 5, 9))
+  added = serving(flowers)
+  assert {cell: added[cell] for cell in column(1, 5, 9)} == slots
+  flowers.update(column(1, 3, 9), 1 / 60)
+  assert serving(flowers) == {cell: added[cell] for cell in column(1, 3, 9)}
+
+
+def test_a_flower_keeps_its_identifier_while_it_retires() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=8)
+  settle(flowers, column(1, 5, 9))
+  before = {visual.cell: visual.identifier for visual in flowers.visuals((), None)}
+  flowers.update(column(1, 9), 1 / 60)
+  assert {visual.cell: visual.identifier for visual in flowers.visuals((), None)} == before
+
+
+def test_withered_extras_grow_back_when_the_window_returns() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=8)
+  marks = column(1, 5, 9)
+  settle(flowers, marks)
+  slots = serving(flowers)
+  flowers.begin_withering()
+  settle(flowers, marks)
+  assert serving(flowers).keys() == set(marks)
+  assert not set(serving(flowers).values()) & set(slots.values())

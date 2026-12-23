@@ -16,7 +16,7 @@ from .drawing import LocalDrawing, Recipe
 from .focus import FocusFilter
 from .kitty_shell import exec_fallback, shell_command, user_shell
 from .lifecycle import CursorCell
-from .multi_cursor import MultiCursorReplyFilter, MultiCursorTracker
+from .multi_cursor import CLEAR_ALL, MultiCursorReplyFilter, MultiCursorTracker
 from .output_arbiter import OutputArbiter
 from .pty_runner import run
 from .screen_resets import ScreenResets
@@ -35,6 +35,7 @@ from .settings import (
   resolve,
 )
 from .shared import RemoteDrawing, connect, runtime_directory
+from .vt_framer import Event
 
 # Everything a window is allowed to ask for lives in `settings`; these names
 # are re-exported because the docs and the tests all learned them here.
@@ -174,10 +175,14 @@ class _Window:
     self.current_cell: CursorCell | None = None
     self.output_arbiter = OutputArbiter(self.write_output)
     # Kitty draws the cursors an application declares and offers no way to
-    # hide them, so we track them, clear Kitty's copy each tick, and answer
-    # the state query from our own record.
+    # hide them, so we track them, clear Kitty's copy as it is made, and
+    # answer the state query from our own record.
     self.tracker = MultiCursorTracker()
-    self.output_arbiter.add_listener(self.tracker.handle)
+    self.output_arbiter.add_listener(self._track_cursors)
+    # The declared cursors as they stood at the last cursor report, which is
+    # the set the caret's cell belongs with; see `on_output`.
+    self.cells: tuple[CursorCell, ...] = ()
+    self._declared: tuple[CursorCell, ...] = ()
     # An application that draws its own caret hides the terminal's first,
     # and the flower is the terminal's. The extra cursors an application
     # declares are not: it asked for those to be drawn, so they keep their
@@ -221,9 +226,17 @@ class _Window:
     self.output.write(data)
     self.output.flush()
 
+  def _track_cursors(self, event: Event) -> None:
+    self.tracker.handle(event)
+    # Behind the very sequence that placed them, so Kitty has no frame to
+    # draw its own cursors in. Where nothing can follow, the tick does it.
+    if self.tracker.suppression_due and self.output_arbiter.follow(CLEAR_ALL):
+      self.tracker.take_suppression()
+
   def on_cursor(self, cell: CursorCell) -> None:
     self.current_cell = cell
     self.tracker.main_cursor = cell
+    self.cells = self.tracker.cells
     # A reply still in flight when focus was lost, or when the caret was
     # handed to the child, must not call the withering flower back.
     if self.drawing_caret:
@@ -236,6 +249,15 @@ class _Window:
       self.log_file.flush()
 
   def on_output(self, data: bytes) -> bool:
+    """Read a chunk of the child's output; True makes reports in flight stale.
+
+    An editor counts the caret among the cursors it declares, and the caret's
+    flower is already drawn, so the drawing has to know which one that is.
+    The caret is polled and the declaration is not: between a new set and the
+    next report, the last known caret can sit on a different cursor's cell.
+    So a new set waits for a report that was asked for after it, and until
+    then the flowers stay where the last matching pair put them.
+    """
     reported = self.cwd_follower.feed(data)
     if reported is not None:
       # Kitty reads the foreground process's directory when it cannot
@@ -244,12 +266,14 @@ class _Window:
         os.chdir(reported)
       except OSError:
         pass
+    declared, self._declared = self._declared, self.tracker.cells
     resets = self.screen_resets.feed(data)
     if not resets:
-      return False
+      return self._declared != declared
     for sequence in resets:
       self.drawing.screen_reset(sequence)
     self.current_cell = self.previous = None
+    self.cells = ()
     return True
 
   def on_visibility(self, visible: bool) -> None:
@@ -297,7 +321,7 @@ class _Window:
       cell,
       self._window_size() if cell is not None else None,
       self.drawing_caret,
-      tuple(self.tracker.cells) if self.drawing_caret else (),
+      self.cells if self.drawing_caret else (),
     )
     self.output.flush()
 

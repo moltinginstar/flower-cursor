@@ -160,7 +160,7 @@ def test_every_cursor_takes_its_turn_in_the_window_cycle():
   extras = MultiCursorFlowers(FLOWERS[0][0], independent_limit=4, garden=garden)
   first = grown(primary, CursorCell(10, 10))
   extras.update(tuple(cells(2)), 1 / 60)
-  names = [runtime.species_of(runtime.active).name for runtime in extras._runtimes]
+  names = [runtime.species_of(runtime.active).name for runtime in extras.runtimes]
   start = NAMES.index(first)
   assert names == [NAMES[(start + 1) % len(NAMES)], NAMES[(start + 2) % len(NAMES)]]
 

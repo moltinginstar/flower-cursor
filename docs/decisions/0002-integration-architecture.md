@@ -92,8 +92,8 @@ These arrive in the child's output stream, which the framer already parses, so n
 integration is needed:
 
 - placement sequences are forwarded to Kitty like any other output, and the wrapper keeps its own
-  copy of the cursor set. On the next tick it clears Kitty's copy with `CSI > 0;4 SP q`, so Kitty's
-  extra cursors don't show under the flowers
+  copy of the cursor set. Right behind each one, in the same write, it clears Kitty's copy with
+  `CSI > 0;4 SP q`, so Kitty never draws a frame with its own extra cursors under the flowers
 - the support query (`CSI > SP q`) and its reply pass through untouched, so applications keep
   detecting support and keep emitting the protocol
 - the state query (`CSI > 100 SP q`) still reaches Kitty, but Kitty's reply, now empty, is swapped
@@ -101,6 +101,11 @@ integration is needed:
 - up to 12 cursors (`--unique-flowers`) each get a flower with its own lifecycle; past that, every
   cursor shows a copy of the main flower, transmitted once (`a=T`) and placed at each cursor
   (`a=p`, about 60 bytes each)
+- an editor may declare the caret's own cell too (Neovim does). It is reported back like the rest,
+  but gets no second flower. The caret's position is polled, so a new set is only drawn once a
+  position requested after it has arrived; until then the caret could be matched to the wrong cursor
+- while the number of cursors stays the same, flowers follow them in screen order; when some are
+  added or removed, the rest are matched, still in order, to whichever cells move them least
 - the protocol's clearing rules (shape 0, ED 2/3/22, reset, screen switch) are the removal events,
   and IND/RI are explicitly not
 

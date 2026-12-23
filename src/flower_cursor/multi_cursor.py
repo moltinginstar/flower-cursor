@@ -6,7 +6,7 @@ in the protocol asks it not to: `DECTCEM` only gates the real caret
 (``child-monitor.c``) and the extra-cursor color has no alpha channel
 (``screen.c``), so there is no way to make them invisible. We therefore let
 Kitty parse each command, keep our own copy of the resulting cursor set, and
-clear Kitty's copy on the next render tick so only our flowers remain.
+clear Kitty's copy in the same write, so only our flowers are ever drawn.
 
 Owning the state means owning the query that reads it back: after we clear,
 Kitty would answer an application's ``CSI > 100 SP q`` with an empty set. The
@@ -96,6 +96,11 @@ class MultiCursorTracker:
       self._shapes.clear()
       self._kitty_holds_cursors = False
 
+  @property
+  def suppression_due(self) -> bool:
+    """Whether Kitty is holding cursors of its own that have to be cleared."""
+    return self._kitty_holds_cursors
+
   def take_suppression(self) -> bytes:
     """Return the sequence that hides Kitty's copy of the cursors, if due."""
     if not self._kitty_holds_cursors:
@@ -130,7 +135,8 @@ class MultiCursorTracker:
       # Colors only tint cursors we are replacing, and an unknown shape
       # is one Kitty ignores. Neither changes the cursor set.
       return
-    self._kitty_holds_cursors = True
+    if shape != _REMOVE:
+      self._kitty_holds_cursors = True
     for group in groups:
       self._apply(shape, group[0], group[1:])
 
