@@ -76,6 +76,8 @@ def test_a_mode_list_reports_every_mode_in_it() -> None:
 
 def test_a_terminal_reset_ends_the_childs_use_of_the_mode() -> None:
   assert FocusReporting(enabled=False) in events(b"\x1bc")
+  # Kitty puts every mode back on a soft reset too.
+  assert FocusReporting(enabled=False) in events(b"\x1b[!p")
 
 
 def test_an_unconfirmed_window_gives_up_its_focus_after_the_grace() -> None:

@@ -6,7 +6,8 @@ so the single-cursor path doesn't have to know about them.
 
 Beyond `independent_limit` simultaneous cursors the per-cursor runtimes are
 dropped and the primary flower is stamped at every cursor instead: identical
-copies, which is still a flower at every cursor rather than Kitty's own.
+copies, which is still a flower at every cursor rather than Kitty's own. When
+that flower withers with nothing taking its place, its copies wither with it.
 
 An editor usually declares the caret's own cell along with the rest. That
 cursor keeps its place in the pairing but gets no flower here, because the
@@ -120,6 +121,8 @@ class MultiCursorFlowers:
     self._next_slot = _FIRST_SLOT
     self._caret: CursorCell | None = None
     self._anchors: dict[CursorCell, float] = {}
+    # The primary flower last copied, and the cells and anchors of its copies.
+    self._copied: tuple[int, tuple[tuple[CursorCell, float], ...]] | None = None
     self._identifiers: dict[tuple[int, int], int] = {}
     self._released: list[int] = []
     self._next_identifier = 1
@@ -142,6 +145,7 @@ class MultiCursorFlowers:
     self._grown.clear()
     self._retiring.clear()
     self._cells = ()
+    self._copied = None
 
   @property
   def animating(self) -> bool:
@@ -223,29 +227,27 @@ class MultiCursorFlowers:
   def visuals(self, primary: tuple[FlowerVisual, ...], stamp: int | None) -> tuple[FlowerVisual, ...]:
     """Renumber *primary*'s visuals and append one set per extra cursor.
 
+    *stamp* is the flower the caret is on, which is the one to copy. Without
+    one the caret has gone, and the copies stay on the flower it left.
+
     Identifiers have to be unique across every runtime because the renderer
     uses them as Kitty placement ids, and each runtime numbers its own
     flowers from one.
     """
     live: set[tuple[int, int]] = set()
     visuals = [self._renumber(_PRIMARY, visual, live) for visual in primary]
-    if self.degraded:
-      source = next((v for v in primary if v.identifier == stamp), None)
-      if source is not None:
-        for index, cell in enumerate(self._extra):
-          visuals.append(
-            self._renumber(
-              _COPIES,
-              replace(
-                source,
-                identifier=index,
-                cell=cell,
-                appearance=stamp,
-                cell_anchor=self._anchors.get(cell, 0.0),
-              ),
-              live,
-            )
-          )
+    if stamp is not None:
+      places = tuple((cell, self._anchors.get(cell, 0.0)) for cell in self._extra)
+      self._copied = (stamp, places) if self.degraded else None
+    if self._copied is not None:
+      copied, places = self._copied
+      source = next((v for v in primary if v.identifier == copied), None)
+      if source is None:
+        self._copied = None
+      else:
+        for index, (cell, anchor) in enumerate(places):
+          copy = replace(source, identifier=index, cell=cell, appearance=copied, cell_anchor=anchor)
+          visuals.append(self._renumber(_COPIES, copy, live))
     for grown in (*self._grown, *self._retiring):
       if grown is not None:
         for visual in grown.runtime.visuals():

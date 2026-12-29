@@ -105,6 +105,44 @@ def test_withering_everything_leaves_each_flower_going_rather_than_gone() -> Non
   assert not flowers.animating
 
 
+def test_copies_wither_with_the_flower_they_copy() -> None:
+  primary = bloomed(LayeredRuntime(MANIFEST))
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
+
+  def copies() -> list:
+    stamp = primary.active.flower.identifier if primary.active else None
+    return [v for v in flowers.visuals(primary.visuals(), stamp) if v.appearance is not None]
+
+  anchors = (0.0, 0.5, 0.0)
+  flowers.update(cells(3), 1 / 60, caret=A, anchors=anchors)
+  before = copies()
+  assert len(before) == 3 and all(copy.live for copy in before)
+
+  primary.begin_withering()
+  flowers.begin_withering()
+  advance(primary, 0.2)
+  leaving = copies()
+  assert [(c.identifier, c.cell, c.cell_anchor) for c in leaving] == [
+    (c.identifier, c.cell, c.cell_anchor) for c in before
+  ]
+  # Each stays with the text it was growing on, and wilts as the original does.
+  assert not any(copy.live for copy in leaving)
+  assert leaving[0].pose == primary.visuals()[0].pose
+  advance(primary, GONE)
+  assert copies() == []
+
+
+def test_a_screen_reset_takes_withering_copies_with_it() -> None:
+  primary = bloomed(LayeredRuntime(MANIFEST))
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
+  flowers.update(cells(3), 1 / 60, caret=A)
+  flowers.visuals(primary.visuals(), primary.active.flower.identifier)
+  primary.begin_withering()
+  flowers.begin_withering()
+  flowers.reset()
+  assert len(flowers.visuals(primary.visuals(), None)) == 1
+
+
 VIEWPORT = ViewportGeometry(30, 100, 1600, 990)
 # The bee's departure is a second or so longer than the withering.
 BEE_GONE = 4.0

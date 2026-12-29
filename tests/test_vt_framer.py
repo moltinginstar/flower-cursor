@@ -176,6 +176,7 @@ def test_screen_erasures_that_drop_extra_cursors_are_reported() -> None:
   # DECSTR leaves the screen itself alone, so it is not a full reset.
   assert _events(b"\x1b[!p") == [
     ScreenErased(soft=True),
+    FocusReporting(enabled=False),
     CursorVisibility(visible=True),
     CursorStyle(0),
   ]

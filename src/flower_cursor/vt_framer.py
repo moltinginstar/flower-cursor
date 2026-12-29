@@ -416,8 +416,9 @@ class VTFramer:
     if final == 0x70 and not private and intermediates == b"!":  # ! p: DECSTR
       # A soft reset drops the extra cursors exactly as RIS does; it
       # leaves the screen alone, so it is not reported as a full reset.
-      # DECTCEM is one of the modes it puts back, so the caret returns,
-      # in the default shape.
+      # Every mode goes back to its default all the same: focus reporting
+      # goes off, and the caret returns, in the default shape.
+      self._extra_events.append(FocusReporting(enabled=False))
       self._extra_events.append(CursorVisibility(visible=True))
       self._extra_events.append(CursorStyle(0))
       return ScreenErased(soft=True)
