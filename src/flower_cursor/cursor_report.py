@@ -9,7 +9,9 @@ from .lifecycle import CursorCell
 
 # DECXCPR (CSI ? 6 n) replies carry a `?` marker that a plain DSR reply does
 # not, so an application's own CSI r;c R reply can be left alone entirely.
-_CPR = re.compile(rb"\x1b\[\?(\d+);(\d+)R")
+_CPR = re.compile(rb"\x1b\[\?(\d{1,9});(\d{1,9})R")
+
+_LONGEST_BODY = 19
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +26,8 @@ def _is_cpr_prefix(value: bytes) -> bool:
   if not value.startswith(b"\x1b[?"):
     return False
   body = value[3:]
+  if len(body) > _LONGEST_BODY:
+    return False
   if body.endswith(b"R") or body.count(b";") > 1:
     return False
   return all(byte == ord(";") or ord("0") <= byte <= ord("9") for byte in body)

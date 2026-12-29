@@ -1,13 +1,12 @@
-"""Everything that turns a window's cursor into pixels, in this process.
+"""Everything that turns a window's cursor into pixels, for the renderer.
 
-A wrapper hands its drawing to one of two things with the same methods: this,
-or `shared.RemoteDrawing`, which sends the same calls to the shared renderer,
-where they arrive here. Nothing in this module reads the terminal; it is told
+The wrapper passes bytes between the terminal and the shell and never draws; it
+tells a renderer process where the cursor is, and that process keeps one
+`LocalDrawing` per window. Nothing in this module reads the terminal; it is told
 the cursor, the viewport and the screen resets, and writes graphics bytes.
 
-Importing it is cheap. Pillow and the artwork are loaded when a
-`LocalDrawing` is built, which a wrapper talking to the shared renderer never
-does.
+Importing it is cheap, because the wrapper needs `Recipe`. Pillow and the
+artwork are loaded when a `LocalDrawing` is built, which only a renderer does.
 """
 
 from __future__ import annotations
@@ -15,42 +14,13 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING
 
 from .geometry import ViewportGeometry
 from .lifecycle import CursorCell
 
-
-class Drawing(Protocol):
-  """What a window asks of whatever draws for it."""
-
-  def move_to(self, cell: CursorCell, anchor: float = 0.0) -> None:
-    """The caret is at *cell*, *anchor* of the way across it; see `cursor_shape`."""
-    ...
-
-  def screen_reset(self, sequence: bytes) -> None: ...
-
-  def wither(self) -> None: ...
-
-  def tick(
-    self,
-    duration: float,
-    cell: CursorCell | None,
-    window_size: tuple[int, int, int, int] | None,
-    drawing: bool,
-    cells: tuple[CursorCell, ...],
-    anchors: tuple[float, ...] = (),
-  ) -> None:
-    """Draw a frame: the caret at *cell*, and the cursors the child declared.
-
-    *cells* may include the caret's own, which has its flower already.
-    *anchors* is where in its cell each of *cells* is, as for `move_to`.
-    """
-    ...
-
-  def wants_tick(self) -> bool: ...
-
-  def close(self) -> None: ...
+if TYPE_CHECKING:
+  from .layered import ArtworkCache
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +95,7 @@ class LocalDrawing:
     *,
     report: Callable[[str], None],
     open_device=None,
-    images: Callable[[Path, str | None], dict] | None = None,
+    artwork: Callable[[Path, str | None], ArtworkCache] | None = None,
   ) -> None:
     from .garden import Garden
     from .graphics_renderer import FlowerRenderer
@@ -142,19 +112,24 @@ class LocalDrawing:
       bee_interval=recipe.bee if recipe.bee is not None else 0.0,
       garden=garden,
     )
-    compositor = GardenCompositor(garden.first, images=images)
+    compositor = GardenCompositor(garden.first, artwork=artwork)
     self.flowers = MultiCursorFlowers(manifest, independent_limit=recipe.unique_flowers, garden=garden)
     self.renderer = FlowerRenderer(self.runtime.pose_library, write, compositor=compositor)
     self.buzz = _open_buzz(recipe.volume, report, open_device)
 
-  def move_to(self, cell: CursorCell, anchor: float = 0.0) -> None:
-    self.runtime.move_to(cell, anchor)
+  def move_to(self, cell: CursorCell, cell_anchor: float, anchor_id: int, anchor_offset: int = 0) -> None:
+    """The caret is at *cell*, and the anchor *anchor_id* went *anchor_offset* columns past it.
 
-  def screen_reset(self, sequence: bytes) -> None:
+    *cell_anchor* is how far across the cell it stands; see `cursor_shape`.
+    """
+    self.renderer.anchor(anchor_id, CursorCell(cell.row, cell.column + anchor_offset))
+    self.runtime.move_to(cell, cell_anchor)
+
+  def screen_reset(self) -> None:
     """The child erased or switched the screen; the flowers on it are gone."""
-    if self.renderer.observe_terminal_output(sequence):
-      self.runtime.reset()
-      self.flowers.reset()
+    self.renderer.forget()
+    self.runtime.reset()
+    self.flowers.reset()
 
   def wither(self) -> None:
     """Leave the way flowers leave: the bee goes quiet and everything wilts."""
@@ -172,8 +147,15 @@ class LocalDrawing:
     cells: tuple[CursorCell, ...],
     anchors: tuple[float, ...] = (),
   ) -> None:
-    self.renderer.flush_pending()
+    """Draw a frame: the caret at *cell*, and the cursors the child declared.
+
+    *cells* may include the caret's own, which has its flower already.
+    *anchors* is how far across its cell each of *cells* is.
+    """
     if cell is None or window_size is None:
+      # Nowhere to draw, which must not leave a bee buzzing.
+      if self.buzz is not None:
+        self.buzz.update(self.runtime.bee, audible=False)
       return
     viewport = ViewportGeometry.measured(*window_size)
     self.runtime.set_geometry(viewport, self.renderer.layout)
@@ -190,6 +172,11 @@ class LocalDrawing:
     self.renderer.render(visuals, cell, duration, viewport=viewport)
     if self.buzz is not None:
       self.buzz.update(self.runtime.bee, audible=drawing)
+
+  @property
+  def shown(self) -> bool:
+    """Whether anything of ours is on the screen."""
+    return self.renderer.shown
 
   def wants_tick(self) -> bool:
     """Whether an unfocused window still has something left to draw, or to hear."""

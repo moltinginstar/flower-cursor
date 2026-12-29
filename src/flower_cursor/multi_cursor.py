@@ -26,7 +26,7 @@ import re
 
 from .cursor_shape import cell_anchor
 from .lifecycle import CursorCell
-from .vt_framer import AltScreenChange, Event, MultipleCursors, ScreenErased
+from .vt_framer import AltScreenChange, Event, MultipleCursors, ScreenErased, bounded_int
 
 # Shape 0 over a whole-screen region: the documented way to drop every extra
 # cursor at once. Sent as two top-level parameters, which is one group.
@@ -57,7 +57,7 @@ def _parse_parameters(parameters: bytes) -> tuple[list[int], list[bool]]:
     return values, sub
   for item in parameters.split(b";"):
     for offset, part in enumerate(item.split(b":")):
-      values.append(int(part) if part.isdigit() else 0)
+      values.append(bounded_int(part) if part.isdigit() else 0)
       sub.append(offset > 0)
   return values, sub
 
@@ -114,6 +114,13 @@ class MultiCursorTracker:
       return b""
     self._kitty_holds_cursors = False
     return CLEAR_ALL
+
+  def redeclaration(self) -> bytes:
+    """Return the sequence that gives Kitty its copy of the cursors back."""
+    self._kitty_holds_cursors = bool(self._shapes)
+    return b"".join(
+      b"\x1b[>%d;2:%d:%d q" % (shape, cell.row + 1, cell.column + 1) for cell, shape in self._shapes.items()
+    )
 
   def state_reply(self) -> bytes:
     """Build the reply Kitty would have sent had we not cleared its state."""

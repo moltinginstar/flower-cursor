@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import math
 import random
+import threading
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 from .bee import DEFAULT_INTERVAL, BeePose, IdleBee, NoBee
 from .bee_art import BeeCompositor
-from .compositor import blend_samples
+from .compositor import DOWNSCALE, blend_samples
 from .easing import require_duration, smoothstep
 from .garden import Garden, Species
 from .geometry import FlowerLayout, ViewportGeometry
@@ -228,6 +230,7 @@ class LayeredRuntime:
           samples[0][0],
           samples,
           cell_anchor=self._anchors[flower.flower.identifier],
+          live=flower is self.active,
           flower=flower,
           species=species,
         )
@@ -248,14 +251,47 @@ class LayeredRuntime:
     return tuple(visuals)
 
 
+class _Layers(dict[tuple[Path, str], Image.Image]):
+  """One species' layers, decoded and scaled for one size of flower."""
+
+
+class ArtworkCache:
+  """One species' scaled layers, shared by every compositor that draws it.
+
+  Zooming the font asks for a new size, so a size is held only while some
+  compositor draws at it, plus the last one asked for: a window opened
+  right after the previous one closed finds its artwork still there.
+  """
+
+  def __init__(self) -> None:
+    self._sizes: weakref.WeakValueDictionary[tuple[int, int], _Layers] = weakref.WeakValueDictionary()
+    self._latest: _Layers | None = None
+    self._lock = threading.Lock()
+
+  def at(self, size: tuple[int, int]) -> _Layers:
+    with self._lock:
+      layers = self._sizes.get(size)
+      if layers is None:
+        layers = self._sizes[size] = _Layers()
+      self._latest = layers
+      return layers
+
+
 class LayeredCompositor:
+  """Draws a flower from its layers, at the size it is shown.
+
+  Every layer is scaled once, when it is first needed at a size, and all
+  the blending, wilting and falling happens on pixels that reach the
+  screen as they are.
+  """
+
   def __init__(
     self,
     manifest: Path,
     size: int = 256,
     *,
     species: str | None = None,
-    images: dict[tuple[Path, str], Image.Image] | None = None,
+    artwork: ArtworkCache | None = None,
   ) -> None:
     data = manifest_data(manifest)
     self.metadata = metadata_from_manifest(data, selected_species=species)
@@ -272,52 +308,57 @@ class LayeredCompositor:
       {layer: tuple(box) for layer, box in crops["layers"].items()} if crops["canvas"] == [size, size] else {}
     )
     self._flights: dict[_FlightKey, _CapturedPetal | None] = {}
-    # Decoded layers never change once loaded, so compositors drawing the
-    # same flower at the same size can hand each other one dictionary: the
-    # shared renderer keeps one per species rather than one per window.
-    self._images: dict[tuple[Path, str], Image.Image] = {} if images is None else images
+    # Scaled layers never change once made, so compositors drawing the same
+    # flower at the same size share them: the renderer keeps one set per
+    # species rather than one per window.
+    self._artwork = ArtworkCache() if artwork is None else artwork
+    self._width = self._height = size
+    self._layers = self._artwork.at((size, size))
     self._bee = BeeCompositor()
 
   @property
   def canvas_scale(self) -> int:
-    """How many canvas pixels this compositor draws per terminal pixel.
-
-    The layered artwork is authored at 256px and supersampled down, so a
-    renderer laying it out has to reserve twice the cells' own pixels or
-    the frame is scaled twice.
-    """
+    """How many times the cells' own size the flower's image is."""
     return 2
+
+  def _draw_at(self, size: tuple[int, int]) -> None:
+    if size == (self._width, self._height):
+      return
+    across, down = size[0] / self._width, size[1] / self._height
+    self._width, self._height = size
+    self._layers = self._artwork.at(size)
+    # Petals already falling were captured at the old size.
+    for key, petal in self._flights.items():
+      if petal is not None:
+        width, height = petal.image.size
+        image = petal.image.resize(
+          (max(1, round(width * across)), max(1, round(height * down))), Image.Resampling.BICUBIC
+        )
+        self._flights[key] = _CapturedPetal(image, (petal.center[0] * across, petal.center[1] * down), petal.velocity)
 
   def _window(self, layer: str) -> tuple[int, int, int, int]:
     """The part of the canvas this layer's images are kept for."""
     crop = self._crops.get(layer)
     if crop is None:
-      return (0, 0, self.size, self.size)
+      return (0, 0, self._width, self._height)
     left, top, right, bottom = crop
+    across, down = self._width / self.size, self._height / self.size
     reach = _BICUBIC_REACH
     return (
-      max(0, left - reach),
-      max(0, top - reach),
-      min(self.size, right + reach),
-      min(self.size, bottom + reach),
+      max(0, math.floor(left * across) - reach),
+      max(0, math.floor(top * down) - reach),
+      min(self._width, math.ceil(right * across) + reach),
+      min(self._height, math.ceil(bottom * down) + reach),
     )
 
   def _image(self, path: Path, layer: str) -> Image.Image:
-    # Kept per compositor rather than in an `lru_cache` on the method: that
-    # cache is shared by every instance and keyed on `self`, so it both
-    # splits one budget across compositors and keeps each of them alive for
-    # the life of the process.
     key = (path, layer)
-    cached = self._images.get(key)
+    cached = self._layers.get(key)
     if cached is None:
       with Image.open(path) as image:
         result = image.convert("RGBa")
       crop = self._crops.get(layer)
-      if crop is None:
-        if result.size != (self.size, self.size):
-          result = result.resize((self.size, self.size), Image.Resampling.LANCZOS)
-        cached = result
-      else:
+      if crop is not None:
         # A crop that misses content would clip the flower without a
         # word, so assets that disagree with their manifest are refused.
         bounds = result.getchannel(3).getbbox()
@@ -329,8 +370,9 @@ class LayeredCompositor:
             f"{path.name} does not fit its {layer!r} crop {list(crop)}; "
             "re-run tools/prepare_layered_assets.py --crops-only"
           )
-        cached = result.crop(self._window(layer))
-      self._images[key] = cached
+      if result.size != (self._width, self._height):
+        result = result.resize((self._width, self._height), DOWNSCALE)
+      cached = self._layers[key] = result if crop is None else result.crop(self._window(layer))
     return cached
 
   def _blend(self, samples: Samples, layer: str) -> _Placed:
@@ -343,9 +385,9 @@ class LayeredCompositor:
 
   def _whole(self, layer: _Placed) -> Image.Image:
     """The layer on a canvas of its own, for the one blend that needs one."""
-    if layer.image.size == (self.size, self.size):
+    if layer.image.size == (self._width, self._height):
       return layer.image
-    canvas = Image.new("RGBa", (self.size, self.size))
+    canvas = Image.new("RGBa", (self._width, self._height))
     canvas.paste(layer.image, layer.offset)
     return canvas
 
@@ -372,11 +414,11 @@ class LayeredCompositor:
       return None
     dx, dy = layer.offset
     bounds = (found[0] + dx, found[1] + dy, found[2] + dx, found[3] + dy)
-    x, y = (v * self.size for v in anchor)
+    x, y = anchor[0] * self._width, anchor[1] * self._height
     left = max(0, math.floor(x + (bounds[0] - x) * amount) - 2)
     top = max(0, math.floor(y + (bounds[1] - y) * amount) - 2)
-    right = min(self.size, math.ceil(x + (bounds[2] - x) * amount) + 2)
-    bottom = min(self.size, math.ceil(y + (bounds[3] - y) * amount) + 2)
+    right = min(self._width, math.ceil(x + (bounds[2] - x) * amount) + 2)
+    bottom = min(self._height, math.ceil(y + (bounds[3] - y) * amount) + 2)
     if right <= left or bottom <= top:
       return None
     inverse = 1 / amount
@@ -426,25 +468,39 @@ class LayeredCompositor:
     height = image.height * (1 - decay)
     if min(width, height) < 0.3:
       return
-    image = image.resize((max(1, round(width)), max(1, round(height))), Image.Resampling.BICUBIC)
-    if cosine < 0:
-      image = ImageOps.mirror(image)
-    image = image.rotate(
-      math.degrees(flight.age * 0.8 * math.sin(flight.index)),
-      resample=Image.Resampling.BICUBIC,
-      expand=True,
-    )
+    # Squash, flip, spin and position in one resample, straight onto the
+    # pixels that are shown, so a slow petal glides instead of stepping.
+    angle = flight.age * 0.8 * math.sin(flight.index)
+    cos, sin = math.cos(angle), math.sin(angle)
+    across = math.copysign(width / image.width, cosine)
+    down = height / image.height
     displacement = petal_displacement(flight.index, flight.age, velocity)
-    x = center[0] + self.size * sum(a * b for a, b in zip(self.right, displacement))
-    y = center[1] + self.size * sum(a * b for a, b in zip(self.down, displacement))
-    canvas.alpha_composite(image.convert("RGBA"), (round(x - image.width / 2), round(y - image.height / 2)))
+    x = center[0] + self._width * sum(a * b for a, b in zip(self.right, displacement))
+    y = center[1] + self._height * sum(a * b for a, b in zip(self.down, displacement))
+    reach_x = (abs(cos) * width + abs(sin) * height) / 2 + 1
+    reach_y = (abs(sin) * width + abs(cos) * height) / 2 + 1
+    left, top = max(0, math.floor(x - reach_x)), max(0, math.floor(y - reach_y))
+    right, bottom = min(self._width, math.ceil(x + reach_x)), min(self._height, math.ceil(y + reach_y))
+    if right <= left or bottom <= top:
+      return
+    a, b, c, d = cos / across, -sin / across, sin / down, cos / down
+    dx, dy = left - x, top - y
+    patch = image.transform(
+      (right - left, bottom - top),
+      Image.Transform.AFFINE,
+      (a, b, a * dx + b * dy + image.width / 2, c, d, c * dx + d * dy + image.height / 2),
+      Image.Resampling.BICUBIC,
+    )
+    canvas.alpha_composite(patch.convert("RGBA"), (left, top))
 
-  def frame(self, visual: FlowerVisual, duration: float = 1 / 60) -> Image.Image:
+  def frame(self, visual: FlowerVisual, duration: float = 1 / 60, size: tuple[int, int] | None = None) -> Image.Image:
+    """The visual's pixels, a flower's at *size* or else as it was authored."""
     if isinstance(visual, BeeVisual):
       return self._bee.frame(visual.bee)
     if not isinstance(visual, LayeredVisual):
       raise TypeError("layered compositor requires a layered visual")
-    canvas = Image.new("RGBA", (self.size, self.size))
+    self._draw_at((self.size, self.size) if size is None else size)
+    canvas = Image.new("RGBA", (self._width, self._height))
     samples = visual.samples
     flower = visual.flower
     intact = min(flower.head.value, *(p.value for p in flower.petals))
@@ -505,10 +561,10 @@ class GardenCompositor:
     first: Species,
     size: int = 256,
     *,
-    images: Callable[[Path, str | None], dict] | None = None,
+    artwork: Callable[[Path, str | None], ArtworkCache] | None = None,
   ) -> None:
     self._size = size
-    self._images = images
+    self._artwork = artwork
     self._first = first
     self._compositors: dict[Species, LayeredCompositor] = {}
     self._compositor(first)
@@ -520,7 +576,7 @@ class GardenCompositor:
         species.manifest,
         self._size,
         species=species.name,
-        images=None if self._images is None else self._images(species.manifest, species.name),
+        artwork=None if self._artwork is None else self._artwork(species.manifest, species.name),
       )
       self._compositors[species] = compositor
     return compositor
@@ -529,9 +585,9 @@ class GardenCompositor:
   def canvas_scale(self) -> int:
     return self._compositors[self._first].canvas_scale
 
-  def frame(self, visual: FlowerVisual, duration: float = 1 / 60) -> Image.Image:
+  def frame(self, visual: FlowerVisual, duration: float = 1 / 60, size: tuple[int, int] | None = None) -> Image.Image:
     species = visual.species if isinstance(visual, LayeredVisual) else None
-    return self._compositor(self._first if species is None else species).frame(visual, duration)
+    return self._compositor(self._first if species is None else species).frame(visual, duration, size)
 
   def retain(self, identifiers: set[int]) -> None:
     for compositor in self._compositors.values():

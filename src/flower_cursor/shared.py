@@ -1,13 +1,13 @@
-"""The wrapper's side of the shared renderer: find it, start it, talk to it.
+"""Find a renderer for this window, or start one.
 
 One per-user process, `daemon`, holds Pillow, the decoded artwork and the audio
-device for every wrapped window. A wrapper sends it the cursor and gets graphics
-bytes back.
-See `docs/shared-renderer.md` for the split and why.
+device for every wrapped window. A window that cannot share one, because the
+temporary directory is unusable or it was told not to, gets one of its own over
+a socket nobody else can see. Either way nothing is drawn in the wrapper.
+See `docs/shared-renderer.md`.
 
-Nothing here may cost a window its flower. A renderer that cannot be started,
-refuses the window, or goes away mid-session leaves the window drawing in its
-own process.
+`connect` blocks for as long as a renderer takes to start, so a window calls it
+from a thread; see `renderer_link`.
 """
 
 from __future__ import annotations
@@ -20,24 +20,21 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
 from pathlib import Path
 
 from . import wire
-from .drawing import Drawing, Recipe
-from .lifecycle import CursorCell
+from .drawing import Recipe
 
-# Not a setting: `off` draws in this process and a directory moves the socket.
+# Not a setting: `off` gives this window a renderer of its own and a directory
+# moves the socket.
 # The tests use both, and it is how to rule the renderer out when something
 # looks wrong.
 DAEMON_VARIABLE = "FLOWER_CURSOR_DAEMON"
 OFF = "off"
-# Long enough for a cold start (an interpreter, Pillow and a species) on a
-# slow machine; past it the window draws for itself rather than wait.
-STARTUP_TIMEOUT = 5.0
-# A tick is one frame; a renderer that has not drawn one in this long is gone.
-REPLY_TIMEOUT = 2.0
-PROTOCOL = 1
+# Long enough for a cold start (an interpreter, Pillow and a species) on a slow
+# machine. The shell is already running; only the flowers wait for it.
+STARTUP_TIMEOUT = 10.0
+PROTOCOL = 2
 # sun_path is 104 bytes on macOS and 108 on Linux, terminator included.
 _SOCKET_PATH_LIMIT = 103
 
@@ -73,13 +70,16 @@ def build_tag(manifest: Path | None = None) -> str:
 
 
 def runtime_directory(environ=os.environ) -> Path | None:
-  """Where this user's renderers listen, or None to draw in-process."""
+  """Where this user's renderers listen, or None for a renderer per window."""
   chosen = environ.get(DAEMON_VARIABLE, "").strip()
   if chosen.lower() == OFF:
     return None
   if chosen:
     return Path(chosen)
-  return Path(tempfile.gettempdir()) / f"flower-cursor-{os.getuid()}"
+  try:
+    return Path(tempfile.gettempdir()) / f"flower-cursor-{os.getuid()}"
+  except OSError:
+    return None
 
 
 def _private_directory(directory: Path) -> bool:
@@ -117,6 +117,10 @@ def _spawn(directory: Path, tag: str) -> None:
     raise subprocess.SubprocessError(f"the renderer exited with {launcher.returncode}")
 
 
+class RendererRefused(Exception):
+  """The renderer is there and will not draw this window, and says why."""
+
+
 def connect(
   recipe: Recipe,
   *,
@@ -124,207 +128,78 @@ def connect(
   tag: str | None = None,
   timeout: float = STARTUP_TIMEOUT,
 ) -> tuple[socket.socket, dict] | None:
-  """A connection the renderer has accepted this window on, or None."""
-  if directory is None or not _private_directory(directory):
+  """A connection a renderer has accepted this window on, or None."""
+  deadline = time.monotonic() + timeout
+  if directory is not None:
+    shared = _connect_shared(recipe, directory, tag, deadline)
+    if shared is not None:
+      return shared
+    # Whatever is wrong with sharing, a renderer of its own may still do.
+    deadline = time.monotonic() + timeout
+  return _connect_private(recipe, deadline)
+
+
+def _greet(connection: socket.socket, recipe: Recipe, deadline: float) -> dict:
+  connection.settimeout(max(0.1, deadline - time.monotonic()))
+  wire.send(connection, {"t": "hello", "v": PROTOCOL, "recipe": recipe.to_json()})
+  reply, _ = wire.receive(connection)
+  if "error" in reply:
+    raise RendererRefused(str(reply["error"]))
+  return reply
+
+
+def _connect_shared(
+  recipe: Recipe, directory: Path, tag: str | None, deadline: float
+) -> tuple[socket.socket, dict] | None:
+  if not _private_directory(directory):
     return None
   tag = build_tag(Path(recipe.manifest)) if tag is None else tag
   path = str(directory / f"{tag}.sock")
   if len(os.fsencode(path)) > _SOCKET_PATH_LIMIT:
     return None
-  deadline = time.monotonic() + timeout
   spawned = False
   while True:
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
       connection.settimeout(max(0.1, deadline - time.monotonic()))
       connection.connect(path)
-      wire.send(connection, {"t": "hello", "v": PROTOCOL, "recipe": recipe.to_json()})
-      reply, _ = wire.receive(connection)
+      return connection, _greet(connection, recipe, deadline)
     except OSError, wire.WireError:
       connection.close()
-      if time.monotonic() >= deadline:
-        return None
-      if not spawned:
-        spawned = True
-        try:
-          _spawn(directory, tag)
-        except OSError, subprocess.SubprocessError:
-          return None
-      time.sleep(0.02)
-      continue
-    if "error" in reply:
+    except BaseException:
       connection.close()
+      raise
+    if time.monotonic() >= deadline:
       return None
-    connection.settimeout(REPLY_TIMEOUT)
-    return connection, reply
+    if not spawned:
+      spawned = True
+      try:
+        _spawn(directory, tag)
+      except OSError, subprocess.SubprocessError:
+        return None
+    time.sleep(0.02)
 
 
-def delete_range(first: int, last: int) -> bytes:
-  """Delete every image with an id in [first, last], and all their placements."""
-  return f"\x1b_Ga=d,d=R,x={first},y={last},q=2\x1b\\".encode("ascii")
-
-
-class RemoteDrawing:
-  """`LocalDrawing`'s methods, carried out by the shared renderer.
-
-  Calls between ticks are queued and go with the next one, in order, so the
-  renderer sees the same sequence a local drawing would have. If the
-  renderer stops answering, its images are deleted by id range and the
-  window builds a `LocalDrawing` of its own from *fallback*.
-  """
-
-  def __init__(
-    self,
-    connection: socket.socket,
-    hello: dict,
-    write: Callable[[bytes], object],
-    *,
-    report: Callable[[str], None],
-    fallback: Callable[[], Drawing],
-  ) -> None:
-    self._connection: socket.socket | None = connection
-    self._images = (int(hello["first"]), int(hello["last"]))
-    self._write = write
-    self._report = report
-    self._fallback = fallback
-    self._events: list[list] = []
-    self._wants = False
-    self.local: Drawing | None = None
-    self.closed = False
-    # Said while the renderer built this window's drawing: before the child
-    # starts, so it reaches the terminal like any startup message.
-    for message in hello.get("say", ()):
-      report(str(message))
-
-  def move_to(self, cell: CursorCell, anchor: float = 0.0) -> None:
-    if self.local is not None:
-      self.local.move_to(cell, anchor)
-    else:
-      self._events.append(["move", cell.row, cell.column, anchor])
-
-  def screen_reset(self, sequence: bytes) -> None:
-    if self.local is not None:
-      self.local.screen_reset(sequence)
-    else:
-      self._events.append(["screen", sequence.decode("latin-1")])
-
-  def wither(self) -> None:
-    if self.local is not None:
-      self.local.wither()
-    else:
-      self._events.append(["wither"])
-
-  def tick(
-    self,
-    duration: float,
-    cell: CursorCell | None,
-    window_size: tuple[int, int, int, int] | None,
-    drawing: bool,
-    cells: tuple[CursorCell, ...],
-    anchors: tuple[float, ...] = (),
-  ) -> None:
-    if self.local is None:
-      reply = self._ask(
-        {
-          "t": "tick",
-          "d": duration,
-          "cell": None if cell is None else [cell.row, cell.column],
-          "vp": None if window_size is None else list(window_size),
-          "drawing": drawing,
-          "cells": [[c.row, c.column] for c in cells],
-          "anchors": list(anchors),
-        }
+def _connect_private(recipe: Recipe, deadline: float) -> tuple[socket.socket, dict] | None:
+  """A renderer for this window alone, which leaves when the window does."""
+  ours, theirs = socket.socketpair()
+  try:
+    with theirs:
+      launcher = subprocess.Popen(
+        [sys.executable, "-m", "flower_cursor.daemon", "--fd", str(theirs.fileno())],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        pass_fds=(theirs.fileno(),),
+        start_new_session=True,
       )
-      if reply is not None:
-        self._wants = bool(reply.get("wants"))
-        return
-    if self.local is not None:
-      self.local.tick(duration, cell, window_size, drawing, cells, anchors)
-
-  def wants_tick(self) -> bool:
-    if self.local is not None:
-      return self.local.wants_tick()
-    return self._wants or bool(self._events)
-
-  def close(self) -> None:
-    if self.closed:
-      return
-    self.closed = True
-    if self.local is not None:
-      self.local.close()
-      return
-    if self._ask({"t": "close"}, fall_back=False) is None:
-      return
-    if self._connection is not None:
-      self._connection.close()
-      self._connection = None
-
-  def _ask(self, header: dict, *, fall_back: bool = True) -> dict | None:
-    """Send the queued events with *header*; write what comes back."""
-    header["ev"], self._events = self._events, []
-    try:
-      assert self._connection is not None
-      wire.send(self._connection, header)
-      reply, payload = wire.receive(self._connection)
-    except OSError, wire.WireError, AssertionError:
-      self._lose(header["ev"], fall_back=fall_back)
+    if launcher.wait(timeout=STARTUP_TIMEOUT) != 0:
+      ours.close()
       return None
-    if payload:
-      self._write(payload)
-    for message in reply.get("say", ()):
-      self._report(str(message))
-    return reply
-
-  def _lose(self, events: list[list], *, fall_back: bool) -> None:
-    if self._connection is not None:
-      self._connection.close()
-      self._connection = None
-    # Whatever the renderer last drew is still on screen, and only this
-    # window knows the ids it drew with.
-    self._write(delete_range(*self._images))
-    if not fall_back:
-      return
-    try:
-      self.local = self._fallback()
-    # Last resort: the shell outlives any flower that cannot be grown.
-    except Exception as error:  # noqa: BLE001
-      self._report(f"flower-cursor: the shared renderer went away and no flower could be grown here ({error})")
-      self.local = _Inert()
-      return
-    for event in events:
-      if event[0] == "move":
-        self.local.move_to(CursorCell(event[1], event[2]), event[3])
-      elif event[0] == "screen":
-        self.local.screen_reset(event[1].encode("latin-1"))
-      elif event[0] == "wither":
-        self.local.wither()
-
-
-class _Inert:
-  """A drawing that draws nothing: what is left when nothing else could be built."""
-
-  def move_to(self, cell: CursorCell, anchor: float = 0.0) -> None:
-    pass
-
-  def screen_reset(self, sequence: bytes) -> None:
-    pass
-
-  def wither(self) -> None:
-    pass
-
-  def tick(
-    self,
-    duration: float,
-    cell: CursorCell | None,
-    window_size: tuple[int, int, int, int] | None,
-    drawing: bool,
-    cells: tuple[CursorCell, ...],
-    anchors: tuple[float, ...] = (),
-  ) -> None:
-    pass
-
-  def wants_tick(self) -> bool:
-    return False
-
-  def close(self) -> None:
-    pass
+    return ours, _greet(ours, recipe, deadline)
+  except OSError, subprocess.SubprocessError, wire.WireError:
+    ours.close()
+    return None
+  except BaseException:
+    ours.close()
+    raise

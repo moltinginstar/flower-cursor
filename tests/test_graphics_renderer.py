@@ -1,10 +1,8 @@
-import base64
-import io
-import re
 from dataclasses import replace
 from random import Random
 
 import pytest
+from graphics import commands, drawn
 from PIL import Image
 
 from flower_cursor.graphics_renderer import FlowerRenderer
@@ -37,77 +35,66 @@ def grown() -> tuple[LayeredRuntime, LayeredCompositor]:
   return runtime, LayeredCompositor(DEFAULT_MANIFEST)
 
 
-def commands(output: bytes) -> list[tuple[dict[str, str], bytes]]:
-  return [
-    (dict(item.split("=", 1) for item in parameters.decode().split(",")), payload)
-    for parameters, payload in re.findall(rb"\x1b_G([^;]*);(.*?)\x1b\\", output, re.DOTALL)
-  ]
-
-
-def transmitted_image(output: bytes) -> Image.Image:
-  payload = b"".join(
-    payload for parameters, payload in commands(output) if parameters.get("a") == "T" or "a" not in parameters
+def hanging_at(cell: CursorCell, compositor=None, library: PoseLibrary = _LIBRARY, **options):
+  """A renderer whose anchor was planted at *cell*, and everything it writes."""
+  written: list[bytes] = []
+  renderer = FlowerRenderer(
+    library, written.append, compositor=compositor or LayeredCompositor(DEFAULT_MANIFEST), **options
   )
-  image = Image.open(io.BytesIO(base64.b64decode(payload)))
-  image.load()
-  return image
+  first, _ = renderer.anchor_ids
+  renderer.anchor(first, cell)
+  return renderer, written
 
 
-def test_renderer_uses_absolute_placement_and_native_pixels_at_the_root() -> None:
+@pytest.mark.parametrize("anchored", [A, B, CursorCell(0, 0)])
+def test_the_root_stands_at_its_cell_wherever_the_anchor_is(anchored: CursorCell) -> None:
   runtime, compositor = grown()
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
+  renderer, written = hanging_at(anchored, compositor)
 
   renderer.render(runtime.visuals(), B, cell_size=(16, 33))
 
-  output = b"".join(writes)
-  parameters = commands(output)[0][0]
-  image = transmitted_image(output)
-  row, column = map(int, re.search(rb"\x1b\[(\d+);(\d+)H", output).groups())
-  root_x = (column - 1) * 16 + int(parameters["X"])
-  root_x += runtime.pose_library.root_anchor[0] * image.width
-  assert abs(root_x - A.column * 16) <= 0.5
-  assert row == A.row
-  assert image.size == NATIVE
-  assert image.mode == "RGBA"
-  assert parameters["p"] == str(runtime.visuals()[0].identifier)
-  assert parameters["C"] == "1"
-  assert parameters["z"] == "1"
-  assert "c" not in parameters and "r" not in parameters
-  assert output.startswith(b"\x1b[s")
-  assert output.endswith(b"\x1b[u")
+  output = b"".join(written)
+  (picture,) = drawn(output, lambda _: anchored, (16, 33))
+  root = runtime.pose_library.root_anchor
+  assert abs(picture.x + root[0] * picture.image.width - A.column * 16) <= 0.5
+  assert picture.y // 33 == A.row - 1
+  assert picture.image.size == NATIVE
+  assert picture.image.mode == "RGBA"
+  assert picture.parameters["p"] == str(runtime.visuals()[0].identifier)
+  assert picture.parameters["C"] == "1"
+  assert picture.parameters["z"] == "1"
+  assert "c" not in picture.parameters and "r" not in picture.parameters
+  # Only graphics commands: the program's cursor is neither moved nor saved.
+  assert output.startswith(b"\x1b_G") and output.endswith(b"\x1b\\")
+  assert b"\x1b[" not in output
 
 
 def test_expanded_canvas_preserves_root_position_and_native_flower_scale() -> None:
   runtime, _ = grown()
   old_root = runtime.pose_library.root_anchor
   expanded = PoseLibrary(runtime.pose_library.assets, root_anchor=(old_root[0] / 2 + 0.25, old_root[1] / 2))
+  asked = []
 
   class ExpandedCompositor:
-    def frame(self, visual, duration):
-      return Image.new("RGBA", (256, 256))
+    def frame(self, visual, duration, size=None):
+      asked.append(size)
+      return Image.new("RGBA", size)
 
     def retain(self, identifiers):
       pass
 
-  writes = []
-  renderer = FlowerRenderer(expanded, writes.append, compositor=ExpandedCompositor(), canvas_scale=2)
+  renderer, written = hanging_at(A, ExpandedCompositor(), expanded, canvas_scale=2)
   renderer.render(runtime.visuals(), A, cell_size=(16, 33))
-  output = b"".join(writes)
-  parameters = commands(output)[0][0]
-  image = transmitted_image(output)
-  row, column = map(int, re.search(rb"\x1b\[(\d+);(\d+)H", output).groups())
-  root_x = (column - 1) * 16 + int(parameters["X"]) + expanded.root_anchor[0] * image.width
-  assert image.size == (144, 128)
-  assert abs(root_x - A.column * 16) <= 0.5
-  assert row == A.row
-  assert expanded.root_anchor[1] * image.height == pytest.approx(old_root[1] * 64)
+  (picture,) = drawn(b"".join(written), lambda _: A, (16, 33))
+  assert asked == [picture.image.size] == [(144, 128)]
+  assert abs(picture.x + expanded.root_anchor[0] * picture.image.width - A.column * 16) <= 0.5
+  assert picture.y // 33 == A.row - 1
+  assert expanded.root_anchor[1] * picture.image.height == pytest.approx(old_root[1] * 64)
 
 
 def test_renderer_skips_unchanged_pixels_and_alternates_two_image_slots() -> None:
   runtime, compositor = grown()
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
+  renderer, writes = hanging_at(A, compositor)
   renderer.render(runtime.visuals(), A)
   first_id = commands(b"".join(writes))[0][0]["i"]
   writes.clear()
@@ -132,8 +119,7 @@ def test_each_flower_owns_its_image_even_when_the_pose_is_shared() -> None:
   runtime, compositor = grown()
   visual = runtime.visuals()[0]
   other = replace(visual, identifier=visual.identifier + 1, cell=B)
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
+  renderer, writes = hanging_at(A, compositor)
 
   renderer.render((visual, other), B)
 
@@ -146,8 +132,7 @@ def test_each_flower_owns_its_image_even_when_the_pose_is_shared() -> None:
 @pytest.mark.parametrize("clear", [False, True])
 def test_renderer_frees_removed_images_and_cleanup_is_idempotent(clear: bool) -> None:
   runtime, compositor = grown()
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
+  renderer, writes = hanging_at(A, compositor)
   renderer.render(runtime.visuals(), A)
   image_id = commands(b"".join(writes))[0][0]["i"]
   writes.clear()
@@ -157,130 +142,104 @@ def test_renderer_frees_removed_images_and_cleanup_is_idempotent(clear: bool) ->
   else:
     renderer.render((), A)
 
-  operations = commands(b"".join(writes))
-  assert len(operations) == 1
-  assert operations[0][0] == {"a": "d", "d": "I", "i": image_id, "p": "1", "q": "2"}
+  operations = [parameters for parameters, _ in commands(b"".join(writes))]
+  assert operations.pop(0) == {"a": "d", "d": "I", "i": image_id, "p": "1", "q": "2"}
+  # The anchor stays for the next flower, and goes once there will be none.
+  anchor = {"a": "d", "d": "I", "i": str(renderer.anchor_ids[0]), "q": "2"}
+  assert operations == ([anchor] if clear else [])
+  assert not renderer.shown
+  renderer.clear()
   writes.clear()
   renderer.clear()
   assert writes == []
 
 
-@pytest.mark.parametrize(
-  "reset",
-  [
-    b"\x1b[2J",
-    b"\x1b[3J",
-    # ED 22 and the `?`-marked DECSED reach the same grman_clear.
-    b"\x1b[22J",
-    b"\x1b[?2J",
-    b"\x1bc",
-    b"\x1b[?47h",
-    b"\x1b[?47l",
-    b"\x1b[?1047h",
-    b"\x1b[?1047l",
-    b"\x1b[?1049h",
-    b"\x1b[?1049l",
-  ],
-)
-def test_screen_reset_split_across_chunks_reuploads_unchanged_frame(reset: bytes) -> None:
+def test_a_wiped_screen_gets_the_unchanged_frame_again_once_there_is_an_anchor() -> None:
   runtime, compositor = grown()
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
+  renderer, writes = hanging_at(A, compositor)
   renderer.render(runtime.visuals(), A)
   writes.clear()
 
-  renderer.observe_terminal_output(reset[:-1])
+  renderer.forget()
+  assert not renderer.shown
   renderer.render(runtime.visuals(), A)
+  # Nothing to hang on yet, and nothing of the old screen's to delete.
   assert writes == []
-  renderer.observe_terminal_output(reset[-1:])
+
+  first, _ = renderer.anchor_ids
+  renderer.anchor(first + 1, A)
   renderer.render(runtime.visuals(), A)
-  assert any(p.get("a") == "T" for p, _ in commands(b"".join(writes)))
+  (picture,) = drawn(b"".join(writes), lambda _: A, (10, 20))
+  assert picture.parameters["P"] == str(first + 1)
 
 
-@pytest.mark.parametrize("mode", [b"47", b"1047", b"1049", b"25;1049"])
-def test_restored_screen_cleans_its_own_retired_placements(mode: bytes) -> None:
+def test_a_flower_left_behind_keeps_its_anchor_until_it_is_gone() -> None:
+  """The text it stood on may scroll; what hangs on the old anchor goes along."""
   runtime, compositor = grown()
-  visual = runtime.visuals()[0]
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
-  renderer.render((visual,), A)
-  main_id = commands(b"".join(writes))[0][0]["i"]
-  writes.clear()
+  renderer, writes = hanging_at(A, compositor)
+  first, _ = renderer.anchor_ids
+  renderer.render(runtime.visuals(), A)
+  runtime.move_to(B)
+  renderer.anchor(first + 1, B)
+  parents: dict[str, set[str]] = {}
+  for _ in range(6):
+    runtime.update(0.05)
+    writes.clear()
+    renderer.render(runtime.visuals(), B)
+    for parameters, _ in commands(b"".join(writes)):
+      assert parameters.get("i") not in {str(first), str(first + 1)}
+      if "P" in parameters:
+        parents.setdefault(parameters["p"], set()).add(parameters["P"])
+  old, new = sorted(parents, key=int)
+  assert parents == {old: {str(first)}, new: {str(first + 1)}}
 
-  assert renderer.observe_terminal_output(b"\x1b[?" + mode + b"h")
-  assert writes == []
-  renderer.render((replace(visual, identifier=99),), B)
-  alternate_id = next(p["i"] for p, _ in commands(b"".join(writes)) if p.get("a") == "T")
   writes.clear()
+  renderer.render(tuple(visual for visual in runtime.visuals() if visual.live), B)
+  deleted = [parameters["i"] for parameters, _ in commands(b"".join(writes)) if parameters["a"] == "d"]
+  # Last, because deleting an anchor deletes what hangs on it.
+  assert deleted[-1] == str(first)
+  assert len(deleted) == 2
 
-  assert renderer.observe_terminal_output(b"\x1b[?" + mode + b"l")
-  assert writes == []
-  renderer.render((), A)
-  assert commands(b"".join(writes)) == [
-    ({"a": "d", "d": "I", "i": main_id, "p": str(visual.identifier), "q": "2"}, b"")
+
+def test_a_live_flower_moves_to_each_new_anchor_without_being_sent_again() -> None:
+  runtime, compositor = grown()
+  renderer, writes = hanging_at(A, compositor)
+  first, _ = renderer.anchor_ids
+  renderer.render(runtime.visuals(), A)
+  writes.clear()
+  renderer.anchor(first + 1, A)
+  renderer.render(runtime.visuals(), A)
+  operations = [parameters for parameters, _ in commands(b"".join(writes))]
+  assert [(p["a"], p.get("P"), p["i"] == str(first)) for p in operations] == [
+    ("p", str(first + 1), False),
+    ("d", None, True),
   ]
-  writes.clear()
-  renderer.observe_terminal_output(b"\x1b[?" + mode + b"h")
-  renderer.render((), B)
-  assert commands(b"".join(writes)) == [({"a": "d", "d": "I", "i": alternate_id, "p": "99", "q": "2"}, b"")]
-
-
-def test_pending_cleanup_does_not_need_a_cursor_or_new_frame() -> None:
-  runtime, compositor = grown()
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
-  renderer.render(runtime.visuals(), A)
-  writes.clear()
-  assert not renderer.observe_terminal_output(b"\x1b[2")
-  assert renderer.observe_terminal_output(b"J")
-  assert writes == []
-  renderer.flush_pending()
-  assert len(commands(b"".join(writes))) == 1
-  writes.clear()
-  renderer.flush_pending()
-  assert writes == []
-
-
-def test_ordinary_output_does_not_invalidate_the_frame() -> None:
-  runtime, compositor = grown()
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
-  renderer.render(runtime.visuals(), A)
-  writes.clear()
-  renderer.observe_terminal_output(b"text\x1b[H\x1b[31m")
-  renderer.render(runtime.visuals(), A)
-  assert writes == []
 
 
 def test_cell_resize_reuploads_native_pixel_geometry() -> None:
   runtime, compositor = grown()
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
+  renderer, writes = hanging_at(A, compositor)
   renderer.render(runtime.visuals(), A, cell_size=(8, 16))
-  assert transmitted_image(b"".join(writes)).size == (66, 60)
+  assert drawn(b"".join(writes), lambda _: A, (8, 16))[0].image.size == (66, 60)
   writes.clear()
   renderer.render(runtime.visuals(), A, cell_size=(16, 33))
-  assert transmitted_image(b"".join(writes)).size == NATIVE
+  assert drawn(b"".join(writes), lambda _: A, (16, 33))[0].image.size == NATIVE
 
 
-def test_left_edge_crops_image_without_shifting_the_root() -> None:
+def test_a_flower_past_the_left_edge_is_left_for_kitty_to_cut_off() -> None:
   cell = CursorCell(4, 0)
   runtime = LayeredRuntime(DEFAULT_MANIFEST, bee_rng=Random(0))
   runtime.move_to(cell)
   runtime.update(0.35)
-  compositor = LayeredCompositor(DEFAULT_MANIFEST)
-  writes: list[bytes] = []
-  renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
+  renderer, writes = hanging_at(cell)
   renderer.render(runtime.visuals(), cell, cell_size=(16, 33))
 
-  output = b"".join(writes)
-  image = transmitted_image(output)
-  parameters = commands(output)[0][0]
-  cropped = NATIVE[0] - image.width
-  assert 0 < cropped < NATIVE[0]
-  assert abs(runtime.pose_library.root_anchor[0] * NATIVE[0] - cropped) <= 0.5
-  assert int(parameters["X"]) == 0
-  assert b"\x1b[4;1H" in output
+  (picture,) = drawn(b"".join(writes), lambda _: cell, (16, 33))
+  assert picture.image.size == NATIVE
+  assert int(picture.parameters["H"]) < 0
+  # Offsets within a cell cannot be negative, so the cells carry the sign.
+  assert 0 <= int(picture.parameters["X"]) < 16 and 0 <= int(picture.parameters["Y"]) < 33
+  assert abs(picture.x + runtime.pose_library.root_anchor[0] * NATIVE[0]) <= 0.5
 
 
 def test_two_renderers_in_one_window_do_not_share_image_ids() -> None:
@@ -289,8 +248,7 @@ def test_two_renderers_in_one_window_do_not_share_image_ids() -> None:
 
   bases = set()
   for _ in range(8):
-    writes: list[bytes] = []
-    renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor)
+    renderer, writes = hanging_at(A, compositor)
     renderer.render(runtime.visuals(), A)
     bases.add(int(commands(b"".join(writes))[0][0]["i"]))
 
@@ -315,8 +273,7 @@ def _copies(count: int):
 
 
 def test_copies_of_one_flower_are_transmitted_once_and_placed_many_times() -> None:
-  written: list[bytes] = []
-  renderer = FlowerRenderer(_LIBRARY, written.append, compositor=LayeredCompositor(DEFAULT_MANIFEST))
+  renderer, written = hanging_at(A)
   renderer.render(_copies(40), CursorCell(row=2, column=10))
   output = b"".join(written)
   assert output.count(b"a=t,") == 1
@@ -327,8 +284,7 @@ def test_copies_of_one_flower_are_transmitted_once_and_placed_many_times() -> No
 
 
 def test_a_copied_frame_replaces_itself_without_erasing_its_other_copies() -> None:
-  written: list[bytes] = []
-  renderer = FlowerRenderer(_LIBRARY, written.append, compositor=LayeredCompositor(DEFAULT_MANIFEST))
+  renderer, written = hanging_at(A)
   renderer.render(_copies(5), CursorCell(row=2, column=10))
   written.clear()
   moved = tuple(replace(visual, cell=CursorCell(row=visual.cell.row, column=11)) for visual in _copies(5))
@@ -340,8 +296,7 @@ def test_a_copied_frame_replaces_itself_without_erasing_its_other_copies() -> No
 
 
 def test_dropping_the_copies_frees_the_image_they_shared() -> None:
-  written: list[bytes] = []
-  renderer = FlowerRenderer(_LIBRARY, written.append, compositor=LayeredCompositor(DEFAULT_MANIFEST))
+  renderer, written = hanging_at(A)
   renderer.render(_copies(5), CursorCell(row=2, column=10))
   written.clear()
   renderer.render((), CursorCell(row=2, column=10))
@@ -354,9 +309,10 @@ def test_clearing_returns_the_shared_image_ids_for_reuse() -> None:
   Bases are drawn from a bounded span, so leaking one per clear would
   eventually wrap the allocator onto ids still in use.
   """
-  renderer = FlowerRenderer(_LIBRARY, lambda data: None, compositor=LayeredCompositor(DEFAULT_MANIFEST))
+  renderer, _ = hanging_at(A)
   for _ in range(3):
+    renderer.anchor(renderer.anchor_ids[0], A)
     renderer.render(_copies(5), CursorCell(row=2, column=10))
     renderer.clear()
   assert renderer._image_bases == {}
-  assert renderer._allocated_bases == 1
+  assert renderer._allocated_bases == 0

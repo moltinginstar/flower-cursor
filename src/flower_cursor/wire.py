@@ -23,22 +23,56 @@ class WireError(ConnectionError):
   """The other end went away, or sent something that is not a message."""
 
 
-def send(connection: socket.socket, header: dict, payload: bytes = b"") -> None:
+def encode(header: dict, payload: bytes = b"") -> bytes:
   encoded = json.dumps(header, separators=(",", ":")).encode()
-  connection.sendall(_LENGTHS.pack(len(encoded), len(payload)) + encoded + payload)
+  return _LENGTHS.pack(len(encoded), len(payload)) + encoded + payload
+
+
+def send(connection: socket.socket, header: dict, payload: bytes = b"") -> None:
+  connection.sendall(encode(header, payload))
 
 
 def receive(connection: socket.socket) -> tuple[dict, bytes]:
-  header_length, payload_length = _LENGTHS.unpack(_exactly(connection, _LENGTHS.size))
+  header_length, payload_length = _lengths(_exactly(connection, _LENGTHS.size))
+  return _header(_exactly(connection, header_length)), _exactly(connection, payload_length)
+
+
+class Decoder:
+  """The same messages, out of whatever pieces they arrive in."""
+
+  def __init__(self) -> None:
+    self._buffer = bytearray()
+
+  def feed(self, data: bytes) -> list[tuple[dict, bytes]]:
+    self._buffer += data
+    messages = []
+    while len(self._buffer) >= _LENGTHS.size:
+      header_length, payload_length = _lengths(self._buffer[: _LENGTHS.size])
+      payload_at = _LENGTHS.size + header_length
+      end = payload_at + payload_length
+      if len(self._buffer) < end:
+        break
+      header = _header(self._buffer[_LENGTHS.size : payload_at])
+      messages.append((header, bytes(self._buffer[payload_at:end])))
+      del self._buffer[:end]
+    return messages
+
+
+def _lengths(encoded: bytes | bytearray) -> tuple[int, int]:
+  header_length, payload_length = _LENGTHS.unpack(encoded)
   if header_length > _MAX_HEADER or payload_length > _MAX_PAYLOAD:
     raise WireError("message too large")
+  return header_length, payload_length
+
+
+def _header(encoded: bytes | bytearray) -> dict:
   try:
-    header = json.loads(_exactly(connection, header_length))
+    header = json.loads(encoded)
   except ValueError as error:
     raise WireError(f"unreadable header ({error})") from None
   if not isinstance(header, dict):
     raise WireError("header is not an object")
-  return header, _exactly(connection, payload_length)
+  return header
 
 
 def _exactly(connection: socket.socket, length: int) -> bytes:

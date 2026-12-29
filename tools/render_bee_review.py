@@ -30,20 +30,20 @@ def advance(runtime, seconds):
     runtime.update(1 / 60)
 
 
-def decode(output, viewport):
+def await_bee(runtime):
+  while not runtime.bee.visible:
+    runtime.update(1 / 60)
+
+
+def decode(output, viewport, anchor):
+  """What *output* draws, everything in it hanging on the one anchor planted at *anchor*."""
   canvas = Image.new("RGBA", (viewport.width, viewport.height))
-  cursor = (0, 0)
+  cw, ch = viewport.cell_size
   parameters = {}
   payload = b""
   placements = []
   layers = []
-  pattern = rb"\x1b\[(\d+);(\d+)H|\x1b_G([^;]*);(.*?)\x1b\\"
-  for match in re.finditer(pattern, output, re.DOTALL):
-    row, column, header, chunk = match.groups()
-    if row is not None:
-      cw, ch = viewport.cell_size
-      cursor = (int(column) - 1) * cw, (int(row) - 1) * ch
-      continue
+  for header, chunk in re.findall(rb"\x1b_G([^;]*);(.*?)\x1b\\", output, re.DOTALL):
     fields = dict(item.split("=", 1) for item in header.decode().split(","))
     if fields.get("a") == "T":
       parameters = fields
@@ -51,8 +51,8 @@ def decode(output, viewport):
     payload += chunk
     if fields.get("m", "0") == "0" and parameters:
       image = Image.open(io.BytesIO(base64.b64decode(payload))).convert("RGBA")
-      x = cursor[0] + int(parameters.get("X", "0"))
-      y = cursor[1] + int(parameters.get("Y", "0"))
+      x = (anchor.column + int(parameters.get("H", "0"))) * cw + int(parameters.get("X", "0"))
+      y = (anchor.row + int(parameters.get("V", "0"))) * ch + int(parameters.get("Y", "0"))
       z, image_id = int(parameters.get("z", "0")), int(parameters["i"])
       layers.append((z, image_id, image, (x, y)))
       placements.append(
@@ -82,7 +82,7 @@ def render_routes(viewport, output, seeds):
     layout = FlowerRenderer(runtime.pose_library, lambda _: None, canvas_scale=2).layout
     runtime.set_geometry(viewport, layout)
     runtime.move_to(cell)
-    advance(runtime, 10)
+    await_bee(runtime)
     bee = runtime.bee
     record = {"seed": seed, "source": [bee.x, bee.y], "samples": [], "checkpoints": []}
     stages = ["approach", "curve", "touchdown", "settled", "lift", "departure"]
@@ -112,9 +112,10 @@ def render_routes(viewport, output, seeds):
       captured.add(stage)
       writes = []
       renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor, canvas_scale=2)
+      renderer.anchor(renderer.anchor_ids[0], cell)
       renderer.render(runtime.visuals(), cell, viewport=viewport)
       stream = b"".join(writes)
-      image, placements = decode(stream, viewport)
+      image, placements = decode(stream, viewport, cell)
       backdrop = Image.new("RGBA", image.size, "#191c25")
       backdrop.alpha_composite(image)
       name = f"seed-{seed:03d}-{stage}"
@@ -200,9 +201,11 @@ def main():
   def checkpoint(name):
     writes = []
     renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor, canvas_scale=2)
-    renderer.render(runtime.visuals(), runtime.active.flower.cell, viewport=viewport)
+    at = runtime.active.flower.cell
+    renderer.anchor(renderer.anchor_ids[0], at)
+    renderer.render(runtime.visuals(), at, viewport=viewport)
     output = b"".join(writes)
-    canvas, placements = decode(output, viewport)
+    canvas, placements = decode(output, viewport, at)
     backdrop = Image.new("RGBA", canvas.size, "#191c25")
     backdrop.alpha_composite(canvas)
     backdrop.convert("RGB").save(args.output / f"{name}.png")
@@ -224,7 +227,7 @@ def main():
       ImageDraw.Draw(patch).text((8, 8), name + " / 4x diagnostic crop", fill="white")
       zooms.append(patch)
 
-  advance(runtime, 10)
+  await_bee(runtime)
   checkpoint("01-outside")
   for _ in range(240):
     runtime.update(1 / 60)
@@ -275,7 +278,7 @@ def main():
   runtime = LayeredRuntime(DEFAULT_MANIFEST, bee_rng=random.Random(args.seed))
   runtime.move_to(cell)
   runtime.set_geometry(viewport, layout)
-  advance(runtime, 10)
+  await_bee(runtime)
   advance(runtime, (runtime.bee.landing_time + runtime.bee.touchdown_time) / 2)
   checkpoint("11-landing-approach")
   runtime.move_to(CursorCell(cell.row, min(viewport.columns - 1, cell.column + 2)))

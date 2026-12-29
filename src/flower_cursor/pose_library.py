@@ -50,6 +50,7 @@ class PoseLibrary:
     self._idle_assets = tuple(idle[phase] for phase in self._idle_phases)
     growth = tuple(asset for asset in assets if asset.name.startswith("grow_"))
     self._growth = PoseLibrary(growth) if growth_idle_handoff and growth else None
+    self._sampled: dict[FlowerPose, tuple[tuple[PoseAsset, float], ...]] = {}
 
   @classmethod
   def from_manifest(cls, manifest_path: Path) -> PoseLibrary:
@@ -120,7 +121,19 @@ class PoseLibrary:
     return tuple(weights.items())
 
   def sample_animated(self, pose: FlowerPose) -> tuple[tuple[PoseAsset, float], ...]:
-    """Blend into the looping idle poses as the flower finishes growing."""
+    """Blend into the looping idle poses as the flower finishes growing.
+
+    Remembered, because drawing one frame asks for the same pose several
+    times over and ranking every asset is most of what a small frame costs.
+    """
+    samples = self._sampled.get(pose)
+    if samples is None:
+      if len(self._sampled) >= 256:
+        self._sampled.clear()
+      samples = self._sampled[pose] = self._sample_animated(pose)
+    return samples
+
+  def _sample_animated(self, pose: FlowerPose) -> tuple[tuple[PoseAsset, float], ...]:
     progress = clamp01((min(pose.stem, pose.bloom, pose.vitality) - 0.95) / 0.045)
     if progress == 0 or len(self._idle_assets) < 2:
       return self._entry_sample(pose)

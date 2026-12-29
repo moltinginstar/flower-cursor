@@ -2,48 +2,76 @@
 
 from __future__ import annotations
 
-import io
+import select
+import socket
 from types import SimpleNamespace
 
 import pytest
 
-from flower_cursor import observer
+from flower_cursor import observer, wire
 from flower_cursor.cursor_shape import EDGE, MIDDLE
+from flower_cursor.cursor_visibility import CURSOR_HIDE
 from flower_cursor.lifecycle import CursorCell
 from flower_cursor.multi_cursor import CLEAR_ALL
 
 
-class _Drawing:
+class Window(observer._Window):
+  """A window with the renderer's end of its connection in the test's hands."""
+
   def __init__(self) -> None:
-    self.frames: list[tuple[CursorCell | None, tuple[CursorCell, ...]]] = []
-    self.moved: tuple[CursorCell | None, float] = (None, EDGE)
-    self.anchors: list[tuple[float, tuple[float, ...]]] = []
+    super().__init__(SimpleNamespace(poll_interval=1, fps=60), recipe=None, log_file=None)
+    ours, self.renderer = socket.socketpair()
+    hello = {"first": 1000, "last": 9000, "anchors": [1000, 1999]}
+    self.link._connector = lambda *_, **__: (ours, hello)
+    self.start()
+    self._serve()
 
-  def move_to(self, cell: CursorCell, anchor: float) -> None:
-    self.moved = (cell, anchor)
+  def _window_size(self):
+    self.tracker.screen_size = (24, 80)
+    return 24, 80, 800, 480
 
-  def screen_reset(self, sequence: bytes) -> None: ...
+  def _serve(self) -> None:
+    readable, _, _ = select.select(self.link.interest()[0], [], [], 5)
+    assert readable
+    self.service(readable, [])
+    self.settle()
 
-  def tick(self, duration, cell, window_size, visible, cells, anchors) -> None:
-    self.frames.append((cell, cells))
-    self.anchors.append((self.moved[1], anchors))
+  def written(self) -> bytes:
+    output = bytes(self.outgoing._data)
+    self.outgoing.clear()
+    return output
+
+  def child_writes(self, data: bytes) -> bool:
+    """Whether what the child wrote makes the answers in flight stale."""
+    before = self._declaration
+    self.output_arbiter.feed_child(data)
+    self.on_output(data)
+    self.settle()
+    return self._declaration != before
+
+  def answer(self, cell: CursorCell) -> None:
+    self.on_cursor(cell, self.before_query()[1])
+
+  def frame(self) -> dict:
+    """What the renderer is asked for, once it has answered."""
+    self.on_tick(1 / 60)
+    header, _ = wire.receive(self.renderer)
+    wire.send(self.renderer, {"wants": True, "shown": True})
+    self._serve()
+    for event, *details in header["ev"]:
+      if event == "move":
+        self.moved = details
+    header["cells"] = tuple(CursorCell(*cell) for cell in header["cells"])
+    header["cell"] = header["cell"] and CursorCell(*header["cell"])
+    return header
 
 
 @pytest.fixture
-def window(monkeypatch):
-  output = io.BytesIO()
-  monkeypatch.setattr(observer.sys, "stdout", SimpleNamespace(buffer=output))
-  monkeypatch.setattr(observer, "connect", lambda *_, **__: None)
-  monkeypatch.setattr(observer, "_grow", lambda *_: _Drawing())
-  monkeypatch.setattr(observer._Window, "_window_size", lambda self: (24, 80, 800, 480))
-  target = observer._Window(SimpleNamespace(poll_interval=1, fps=60), recipe=None, command=[], log_file=None)
-  target.tracker.screen_size = (24, 80)
-  return target
-
-
-def child_writes(window, data: bytes) -> bool:
-  window.output_arbiter.feed_child(data)
-  return window.on_output(data)
+def window():
+  target = Window()
+  yield target
+  target.link.close()
+  target.renderer.close()
 
 
 def marks(*rows: int) -> bytes:
@@ -54,65 +82,110 @@ def column(*rows: int) -> tuple[CursorCell, ...]:
   return tuple(CursorCell(row, 0) for row in rows)
 
 
+def test_kitty_keeps_its_cursors_until_there_are_flowers_for_them(window) -> None:
+  window.child_writes(b"text" + marks(1, 2))
+  assert window.written() == b"text" + marks(1, 2)
+  window.frame()
+  assert window.written() == CURSOR_HIDE + CLEAR_ALL
+
+
 def test_kittys_own_cursors_are_cleared_in_the_write_that_places_them(window) -> None:
-  child_writes(window, b"text" + marks(1, 2) + b"more")
-  assert window.output.getvalue() == b"text" + marks(1, 2) + CLEAR_ALL + b"more"
-  window.on_tick(1 / 60)
-  assert window.output.getvalue().count(CLEAR_ALL) == 1
+  window.frame()
+  window.written()
+  window.child_writes(b"text" + marks(1, 2) + b"more")
+  assert window.written() == b"text" + marks(1, 2) + CLEAR_ALL + b"more"
+  window.frame()
+  assert CLEAR_ALL not in window.written()
+
+
+def test_a_lost_renderer_gives_kitty_every_cursor_back(window) -> None:
+  window.frame()
+  window.child_writes(marks(1, 2))
+  window.written()
+  window.link.drop()
+  window.settle()
+  output = window.written()
+  assert b"\x1b[?25h" in output
+  assert b"2:2:1" in output and b"2:3:1" in output
 
 
 def test_a_new_set_of_cursors_waits_for_the_caret_that_goes_with_it(window) -> None:
-  assert child_writes(window, marks(1, 2, 3))
-  window.on_cursor(CursorCell(3, 0))
-  window.on_tick(1 / 60)
-  assert window.drawing.frames[-1] == (CursorCell(3, 0), column(1, 2, 3))
+  assert window.child_writes(marks(1, 2, 3))
+  window.answer(CursorCell(3, 0))
+  frame = window.frame()
+  assert (frame["cell"], frame["cells"]) == (CursorCell(3, 0), column(1, 2, 3))
 
   # Everything moves down a line: the caret still held is now the middle mark.
-  assert child_writes(window, CLEAR_ALL + marks(2, 3, 4))
-  window.on_tick(1 / 60)
-  assert window.drawing.frames[-1] == (CursorCell(3, 0), column(1, 2, 3))
-  window.on_cursor(CursorCell(4, 0))
-  window.on_tick(1 / 60)
-  assert window.drawing.frames[-1] == (CursorCell(4, 0), column(2, 3, 4))
+  _, asked_before = window.before_query()
+  assert window.child_writes(CLEAR_ALL + marks(2, 3, 4))
+  window.on_cursor(CursorCell(3, 0), asked_before)
+  frame = window.frame()
+  assert (frame["cell"], frame["cells"]) == (CursorCell(3, 0), column(1, 2, 3))
+  window.answer(CursorCell(4, 0))
+  frame = window.frame()
+  assert (frame["cell"], frame["cells"]) == (CursorCell(4, 0), column(2, 3, 4))
 
 
 def test_declaring_the_same_cursors_again_makes_no_report_stale(window) -> None:
-  assert child_writes(window, marks(1, 2))
-  assert not child_writes(window, CLEAR_ALL + marks(1, 2))
-  assert not child_writes(window, b"typing")
+  assert window.child_writes(marks(1, 2))
+  assert not window.child_writes(CLEAR_ALL + marks(1, 2))
+  assert not window.child_writes(b"typing")
 
 
 def test_the_flower_stands_where_the_programs_cursor_shape_points(window) -> None:
-  window.on_cursor(CursorCell(3, 5))
-  window.on_tick(1 / 60)
-  assert window.drawing.anchors[-1] == (EDGE, ())
+  window.answer(CursorCell(3, 5))
+  window.frame()
+  assert window.moved[:3] == [3, 5, EDGE]
   # A new shape alone is worth asking where the caret is: it may have moved too.
-  assert child_writes(window, b"\x1b[2 q")
-  window.on_cursor(CursorCell(3, 5))
-  window.on_tick(1 / 60)
-  assert window.drawing.anchors[-1] == (MIDDLE, ())
-  assert not child_writes(window, b"\x1b[2 q")
+  assert window.child_writes(b"\x1b[2 q")
+  window.answer(CursorCell(3, 5))
+  window.frame()
+  assert window.moved[:3] == [3, 5, MIDDLE]
+  assert not window.child_writes(b"\x1b[2 q")
 
 
 def test_a_new_shape_waits_for_the_caret_that_goes_with_it(window) -> None:
-  child_writes(window, b"\x1b[6 q")
-  window.on_cursor(CursorCell(3, 5))
+  window.child_writes(b"\x1b[6 q")
+  window.answer(CursorCell(3, 5))
   # Leaving insert mode: a block, one cell to the left.
-  assert child_writes(window, b"\x1b[2 q\x1b[4;5H")
-  window.on_tick(1 / 60)
-  assert (window.drawing.frames[-1][0], window.drawing.anchors[-1][0]) == (CursorCell(3, 5), EDGE)
-  window.on_cursor(CursorCell(3, 4))
-  window.on_tick(1 / 60)
-  assert (window.drawing.frames[-1][0], window.drawing.anchors[-1][0]) == (CursorCell(3, 4), MIDDLE)
+  _, asked_before = window.before_query()
+  assert window.child_writes(b"\x1b[2 q\x1b[4;5H")
+  window.on_cursor(CursorCell(3, 5), asked_before)
+  window.frame()
+  assert window.moved[:3] == [3, 5, EDGE]
+  window.answer(CursorCell(3, 4))
+  window.frame()
+  assert window.moved[:3] == [3, 4, MIDDLE]
 
 
 def test_marks_that_follow_the_main_cursor_take_its_shape_and_others_keep_their_own(window) -> None:
-  child_writes(window, b"\x1b[2 q" + marks(1) + b"\x1b[>2;2:3:1 q" + b"\x1b[>1;2:4:1 q")
-  window.on_cursor(CursorCell(1, 0))
-  window.on_tick(1 / 60)
-  assert window.drawing.frames[-1][1] == column(1, 2, 3)
-  assert window.drawing.anchors[-1] == (MIDDLE, (MIDDLE, EDGE, MIDDLE))
-  child_writes(window, b"\x1b[6 q")
-  window.on_cursor(CursorCell(1, 0))
-  window.on_tick(1 / 60)
-  assert window.drawing.anchors[-1] == (EDGE, (EDGE, EDGE, MIDDLE))
+  window.child_writes(b"\x1b[2 q" + marks(1) + b"\x1b[>2;2:3:1 q" + b"\x1b[>1;2:4:1 q")
+  window.answer(CursorCell(1, 0))
+  frame = window.frame()
+  assert frame["cells"] == column(1, 2, 3)
+  assert (window.moved[2], frame["anchors"]) == (MIDDLE, [MIDDLE, EDGE, MIDDLE])
+  window.child_writes(b"\x1b[6 q")
+  window.answer(CursorCell(1, 0))
+  frame = window.frame()
+  assert (window.moved[2], frame["anchors"]) == (EDGE, [EDGE, EDGE, MIDDLE])
+
+
+def test_an_answer_from_before_the_screen_was_wiped_is_not_used(window) -> None:
+  _, asked_before = window.before_query()
+  window.child_writes(b"\x1b[?1049h")
+  window.on_cursor(CursorCell(3, 5), asked_before)
+  assert window.current_cell is None
+
+
+def test_a_filled_last_column_is_told_from_the_line_below(window) -> None:
+  # Kitty says the start of the next line; the anchor went one past the end.
+  window.answer(CursorCell(3, 78))
+  window.child_writes(b"ab")
+  window.answer(CursorCell(4, 0))
+  window.frame()
+  assert window.moved[:2] == [3, 79] and window.moved[4] == 1
+  # Moving there is another matter.
+  window.child_writes(b"\x1b[5;1H")
+  window.answer(CursorCell(4, 0))
+  window.frame()
+  assert window.moved[:2] == [4, 0] and window.moved[4] == 0

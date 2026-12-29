@@ -3,16 +3,16 @@ import io
 import json
 import math
 import random
-import re
 from dataclasses import dataclass, replace
 
 import pytest
+from graphics import commands, drawn
 from PIL import Image
 
 from flower_cursor.bee import BeePose
 from flower_cursor.bee_art import ASSETS, BeeCompositor
 from flower_cursor.geometry import ViewportGeometry
-from flower_cursor.graphics_renderer import DOWNSCALE, FlowerRenderer
+from flower_cursor.graphics_renderer import FlowerRenderer
 from flower_cursor.layered import BeeVisual, LayeredCompositor, LayeredRuntime
 from flower_cursor.lifecycle import CursorCell
 from flower_cursor.multi_runtime import MultiCursorFlowers
@@ -26,25 +26,15 @@ def rgba_pixels(image):
   return [image.getpixel((x, y)) for y in range(image.height) for x in range(image.width)]
 
 
-def commands(output):
-  return [
-    (dict(item.split("=", 1) for item in parameters.decode().split(",")), payload)
-    for parameters, payload in re.findall(rb"\x1b_G([^;]*);(.*?)\x1b\\", output, re.DOTALL)
-  ]
-
-
 def transmission(output):
-  parts = [(p, data) for p, data in commands(output) if p.get("a") == "T" or "a" not in p]
-  image = Image.open(io.BytesIO(base64.b64decode(b"".join(data for _, data in parts))))
-  image.load()
-  parameters = parts[0][0]
-  row, column = map(int, re.search(rb"\x1b\[(\d+);(\d+)H", output).groups())
-  cw, ch = VIEWPORT.cell_size
-  origin = (
-    (column - 1) * cw + int(parameters.get("X", 0)),
-    (row - 1) * ch + int(parameters.get("Y", 0)),
-  )
-  return parameters, image, origin
+  """The first picture sent, and where it goes, hanging on an anchor at A."""
+  picture = drawn(output, lambda _: A, VIEWPORT.cell_size)[0]
+  return picture.parameters, picture.image, (picture.x, picture.y)
+
+
+def full_visitor(compositor, visitor):
+  frame = compositor.frame(visitor)
+  return frame.crop(frame.getchannel("A").getbbox())
 
 
 @dataclass(frozen=True)
@@ -54,6 +44,7 @@ class KittyPlacement:
   z: int
   image: Image.Image
   origin: tuple[int, int]
+  parent: int
 
 
 class KittyScene:
@@ -61,31 +52,22 @@ class KittyScene:
     self.viewport = viewport
     self.images = {}
     self.placements = {}
-    self.cursor = (0, 0)
-    self.saved_cursor = self.cursor
+    self.anchors = {}
     self.pending = None
 
+  def plant(self, image_id, cell):
+    """What the wrapper does in the terminal, which the renderer is only told."""
+    cw, ch = self.viewport.cell_size
+    self.anchors[image_id] = (cell.column * cw, cell.row * ch)
+
   def feed(self, output):
-    tokens = re.finditer(rb"\x1b_G([^;]*);(.*?)\x1b\\|\x1b\[(\d+);(\d+)H|\x1b\[([su])", output, re.DOTALL)
-    for token in tokens:
-      control, payload, row, column, save_restore = token.groups()
-      if row is not None:
-        cw, ch = self.viewport.cell_size
-        self.cursor = ((int(column) - 1) * cw, (int(row) - 1) * ch)
-        continue
-      if save_restore is not None:
-        if save_restore == b"s":
-          self.saved_cursor = self.cursor
-        else:
-          self.cursor = self.saved_cursor
-        continue
-      parameters = dict(item.split("=", 1) for item in control.decode().split(","))
+    for parameters, payload in commands(output):
       action = parameters.get("a")
       if action in ("T", "t"):
         assert self.pending is None
-        self.pending = (parameters, bytearray(), self.cursor)
+        self.pending = (parameters, bytearray())
       if self.pending is not None:
-        initial, encoded, cursor = self.pending
+        initial, encoded = self.pending
         encoded.extend(payload)
         if parameters.get("m", "0") == "1":
           continue
@@ -95,13 +77,17 @@ class KittyScene:
         self.placements = {key: value for key, value in self.placements.items() if key[0] != image_id}
         self.pending = None
         if initial["a"] == "T":
-          self._place(initial, cursor)
+          self._place(initial)
       elif action == "p":
-        self._place(parameters, self.cursor)
+        self._place(parameters)
       elif action == "d":
         assert parameters["d"] in ("i", "I")
         image_id = int(parameters["i"])
         placement_id = int(parameters["p"]) if "p" in parameters else None
+        if self.anchors.pop(image_id, None) is not None:
+          # An anchor takes everything hanging on it along.
+          self.placements = {key: value for key, value in self.placements.items() if value.parent != image_id}
+          continue
         self.placements = {
           key: value
           for key, value in self.placements.items()
@@ -113,12 +99,16 @@ class KittyScene:
         pytest.fail(f"unexpected graphics command: {parameters}")
     assert self.pending is None
 
-  def _place(self, parameters, cursor):
+  def _place(self, parameters):
     assert "c" not in parameters and "r" not in parameters
     image_id, placement_id = int(parameters["i"]), int(parameters["p"])
-    origin = tuple(cursor[i] + int(parameters.get(key, 0)) for i, key in enumerate(("X", "Y")))
+    parent = int(parameters["P"])
+    origin = tuple(
+      self.anchors[parent][i] + int(parameters.get(cells, 0)) * self.viewport.cell_size[i] + int(parameters.get(key, 0))
+      for i, (cells, key) in enumerate((("H", "X"), ("V", "Y")))
+    )
     self.placements[image_id, placement_id] = KittyPlacement(
-      image_id, placement_id, int(parameters.get("z", 0)), self.images[image_id], origin
+      image_id, placement_id, int(parameters.get("z", 0)), self.images[image_id], origin, parent
     )
 
   def ordered(self):
@@ -127,7 +117,10 @@ class KittyScene:
   def frame(self, placements=None):
     canvas = Image.new("RGBA", (self.viewport.width, self.viewport.height))
     for placement in self.ordered() if placements is None else placements:
-      canvas.alpha_composite(placement.image, placement.origin)
+      # What hangs past the window's edge is Kitty's to cut off.
+      left, top = (max(0, -edge) for edge in placement.origin)
+      image = placement.image.crop((left, top, *placement.image.size))
+      canvas.alpha_composite(image, (placement.origin[0] + left, placement.origin[1] + top))
     return canvas
 
 
@@ -142,6 +135,7 @@ def scene():
   compositor = LayeredCompositor(DEFAULT_MANIFEST)
   writes = []
   renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor, canvas_scale=2)
+  renderer.anchor(renderer.anchor_ids[0], A)
   runtime.set_geometry(VIEWPORT, renderer.layout)
   runtime.move_to(A)
   # The wait between visits is randomized; pin it so the seconds below are
@@ -213,11 +207,13 @@ def test_full_visit_crosses_viewport_at_constant_size_and_renderer_reclaims_id(s
       parameters, image, origin = transmission(output)
       seen_visible = True
       last_id = parameters["i"]
-      frame = compositor.frame(visitors[0])
-      artwork = frame.getchannel("A").getbbox()
-      seen_clipped |= image.size != frame.crop(artwork).size
-      assert 0 <= origin[0] <= VIEWPORT.width - image.width
-      assert 0 <= origin[1] <= VIEWPORT.height - image.height
+      assert image.size == full_visitor(compositor, visitors[0]).size
+      # Never sent while nothing of it is in the window.
+      assert -image.width < origin[0] < VIEWPORT.width
+      assert -image.height < origin[1] < VIEWPORT.height
+      seen_clipped |= min(origin) < 0 or (
+        origin[0] + image.width > VIEWPORT.width or origin[1] + image.height > VIEWPORT.height
+      )
     if visitors:
       assert visitors[0].bee.size == (50, 45)
     else:
@@ -235,7 +231,7 @@ def test_full_visit_crosses_viewport_at_constant_size_and_renderer_reclaims_id(s
 
 
 @pytest.mark.parametrize("origin", [(-13, 120), (1590, 120), (200, -11), (200, 980), (-13, -11), (1590, 980)])
-def test_renderer_crops_real_bee_pixels_at_every_viewport_edge(scene, origin):
+def test_a_bee_past_any_edge_is_sent_whole_for_kitty_to_cut_off(scene, origin):
   _, compositor, renderer, writes, visitor = scene
   pose = replace(visitor.bee, bank=18, folded=0.3, wing_phase=0.23)
   full = compositor.frame(replace(visitor, bee=pose))
@@ -251,16 +247,8 @@ def test_renderer_crops_real_bee_pixels_at_every_viewport_edge(scene, origin):
   full = full.crop(artwork)
   renderer.render((visitor,), A, viewport=VIEWPORT)
   parameters, image, placed = transmission(b"".join(writes))
-  bounds = (
-    max(0, -origin[0]),
-    max(0, -origin[1]),
-    min(full.width, VIEWPORT.width - origin[0]),
-    min(full.height, VIEWPORT.height - origin[1]),
-  )
-  expected = full.crop(bounds)
-  assert image.size == expected.size
-  assert image.tobytes() == expected.tobytes()
-  assert placed == (max(0, origin[0]), max(0, origin[1]))
+  assert image.tobytes() == full.tobytes()
+  assert placed == origin
   assert parameters["p"] == str(visitor.identifier)
   assert "c" not in parameters and "r" not in parameters
   assert parameters["C"] == "1"
@@ -290,6 +278,7 @@ def test_offscreen_or_missing_viewport_frees_owned_bee_image(scene, edge):
   operations = [p for p, _ in commands(b"".join(writes))]
   assert operations == [{"a": "d", "d": "I", "i": previous["i"], "p": str(visitor.identifier), "q": "2"}]
   assert visitor.identifier not in renderer._image_bases
+  renderer.clear()
   writes.clear()
   renderer.clear()
   assert writes == []
@@ -299,43 +288,25 @@ def test_identical_pixels_moving_within_one_cell_update_offsets_and_cache_exact_
   _, _, renderer, writes, visitor = scene
   visitor = replace(visitor, bee=replace(visitor.bee, x=250, y=150))
   renderer.render((visitor,), A, viewport=VIEWPORT)
-  first, pixels, origin = transmission(b"".join(writes))
+  first, _, _ = transmission(b"".join(writes))
   writes.clear()
   renderer.render((visitor,), A, viewport=VIEWPORT)
   assert writes == []
   moved = replace(visitor, bee=replace(visitor.bee, x=visitor.bee.x + 1, y=visitor.bee.y + 1))
   renderer.render((moved,), A, viewport=VIEWPORT)
-  second, moved_pixels, moved_origin = transmission(b"".join(writes))
+  # The picture is there already: it only has to go somewhere else.
+  ((second, payload),) = commands(b"".join(writes))
   assert moved.cell == visitor.cell
-  assert moved_origin == (origin[0] + 1, origin[1] + 1)
-  assert pixels.tobytes() == moved_pixels.tobytes()
-  assert first["i"] != second["i"]
-  assert any(p.get("a") == "d" and p["i"] == first["i"] for p, _ in commands(b"".join(writes)))
+  assert (second["a"], second["i"], second["p"], payload) == ("p", first["i"], first["p"], b"")
+  assert int(second["X"]) - int(first["X"]) + 16 * (int(second["H"]) - int(first["H"])) == 1
+  assert int(second["Y"]) - int(first["Y"]) + 33 * (int(second["V"]) - int(first["V"])) == 1
   writes.clear()
   renderer.render((moved,), A, viewport=VIEWPORT)
   assert writes == []
-  renderer.render((visitor,), A, viewport=VIEWPORT)
-  assert transmission(b"".join(writes))[0]["i"] == first["i"]
-
-
-def test_viewport_resize_reclips_even_when_cell_size_does_not_change(scene):
-  _, compositor, renderer, writes, visitor = scene
-  visitor = replace(visitor, bee=replace(visitor.bee, x=790, y=500))
-  renderer.render((visitor,), A, viewport=VIEWPORT)
-  writes.clear()
-  smaller = ViewportGeometry(16, 50, 800, 528)
-  assert smaller.cell_size == VIEWPORT.cell_size
-  renderer.render((visitor,), A, viewport=smaller)
-  _, image, origin = transmission(b"".join(writes))
-  full = compositor.frame(visitor)
-  full = full.crop(full.getchannel("A").getbbox())
-  assert image.width < full.width
-  assert image.tobytes() == full.crop((0, 0, 800 - origin[0], full.height)).tobytes()
-  assert origin[0] + image.width == 800
 
 
 @pytest.mark.parametrize("origin", [(1280, 100), (100, 792), (1280, 792)])
-def test_remainder_pixels_use_legal_cell_without_shifting_artwork(scene, origin):
+def test_a_bee_over_the_pixels_no_cell_covers_is_not_shifted(scene, origin):
   _, compositor, renderer, writes, visitor = scene
   viewport = ViewportGeometry(24, 80, 1283, 803)
   full = compositor.frame(visitor)
@@ -343,55 +314,27 @@ def test_remainder_pixels_use_legal_cell_without_shifting_artwork(scene, origin)
   left, top = origin[0] - artwork[0], origin[1] - artwork[1]
   visitor = replace(visitor, bee=replace(visitor.bee, x=left + full.width / 2, y=top + full.height / 2))
   renderer.render((visitor,), A, viewport=viewport)
-  output = b"".join(writes)
-  _, image, placed = transmission(output)
-  row, column = map(int, re.search(rb"\x1b\[(\d+);(\d+)H", output).groups())
-  assert 1 <= row <= viewport.rows
-  assert 1 <= column <= viewport.columns
-  assert placed[0] + image.width <= viewport.width
-  assert placed[1] + image.height <= viewport.height
+  terminal = KittyScene(viewport)
+  terminal.plant(renderer.anchor_ids[0], A)
+  terminal.feed(b"".join(writes))
   expected = Image.new("RGBA", (viewport.width, viewport.height))
   expected.alpha_composite(full, (left, top))
-  actual = Image.new("RGBA", expected.size)
-  actual.alpha_composite(image, placed)
+  actual = terminal.frame()
   assert actual.tobytes() == expected.tobytes()
   if origin != (1280, 792):
     assert actual.getchannel("A").getbbox()
 
 
-@pytest.mark.parametrize("reset", [b"\x1b[2J", b"\x1b[?2J", b"\x1bc"])
-def test_screen_reset_reclaims_bee_image_before_repaint(scene, reset):
+def test_a_bee_is_sent_again_after_its_screen_was_wiped(scene):
   _, _, renderer, writes, visitor = scene
   visitor = replace(visitor, bee=replace(visitor.bee, x=250, y=150))
   renderer.render((visitor,), A, viewport=VIEWPORT)
-  old = transmission(b"".join(writes))[0]
   writes.clear()
-  assert renderer.observe_terminal_output(reset)
+  renderer.forget()
+  renderer.anchor(renderer.anchor_ids[0] + 1, A)
   renderer.render((visitor,), A, viewport=VIEWPORT)
   operations = [p for p, _ in commands(b"".join(writes)) if "a" in p]
-  assert [p["a"] for p in operations] == ["d", "T"]
-  assert operations[0]["i"] == old["i"] and operations[0]["d"] == "I"
-
-
-def test_alternate_buffer_restoration_reclaims_only_its_owned_bee(scene):
-  _, _, renderer, writes, visitor = scene
-  visitor = replace(visitor, bee=replace(visitor.bee, x=250, y=150))
-  renderer.render((visitor,), A, viewport=VIEWPORT)
-  main_id = transmission(b"".join(writes))[0]["i"]
-  writes.clear()
-  assert renderer.observe_terminal_output(b"\x1b[?1049h")
-  alternate = replace(visitor, identifier=visitor.identifier + 100)
-  renderer.render((alternate,), A, viewport=VIEWPORT)
-  alternate_id = transmission(b"".join(writes))[0]["i"]
-  assert main_id != alternate_id
-  writes.clear()
-  renderer.clear()
-  assert [p["i"] for p, _ in commands(b"".join(writes))] == [alternate_id]
-  writes.clear()
-  assert renderer.observe_terminal_output(b"\x1b[?1049l")
-  renderer.render((), A, viewport=VIEWPORT)
-  assert [p["i"] for p, _ in commands(b"".join(writes))] == [main_id]
-  assert not renderer._image_bases
+  assert [(p["a"], p["P"]) for p in operations] == [("T", str(renderer.anchor_ids[0] + 1))]
 
 
 @pytest.mark.parametrize("cell", [A, CursorCell(0, 0), CursorCell(0, 50)])
@@ -402,6 +345,7 @@ def test_real_flower_pixels_and_placement_unchanged_by_shared_geometry(cell, cus
   writes = []
   options = {"columns": 7, "rows": 3, "anchor_columns": 2, "anchor_rows": 2} if custom else {}
   renderer = FlowerRenderer(runtime.pose_library, writes.append, compositor=compositor, canvas_scale=2, **options)
+  renderer.anchor(renderer.anchor_ids[0], A)
   runtime.move_to(cell)
   advance(runtime, 1)
   visual = runtime.visuals()[0]
@@ -410,14 +354,12 @@ def test_real_flower_pixels_and_placement_unchanged_by_shared_geometry(cell, cus
   left = (cell.column - anchors[0]) * 16
   left += round(anchors[0] * 16 - runtime.pose_library.root_anchor[0] * width)
   top = (cell.row - anchors[1]) * 33 + 2
-  expected = compositor.frame(visual).convert("RGBa").resize((width, height), DOWNSCALE).convert("RGBA")
-  if left < 0 or top < 0:
-    expected = expected.crop((max(0, -left), max(0, -top), width, height))
+  expected = compositor.frame(visual, size=(width, height))
   renderer.render((visual,), cell, viewport=VIEWPORT)
   _, image, origin = transmission(b"".join(writes))
-  assert image.size == expected.size
+  assert image.size == expected.size == (width, height)
   assert image.tobytes() == expected.tobytes()
-  assert origin == (max(0, left), max(0, top))
+  assert origin == (left, top)
 
 
 def test_primary_only_bee_survives_independent_copies_transitions_with_unique_ids(scene):
@@ -473,6 +415,8 @@ def test_recycled_lower_bee_image_id_stays_above_real_flowers(secondary_count, z
   extras = MultiCursorFlowers(DEFAULT_MANIFEST, independent_limit=2)
   cells = tuple(CursorCell(A.row, A.column + i + 1) for i in range(secondary_count))
   terminal = KittyScene(VIEWPORT)
+  renderer.anchor(renderer.anchor_ids[0], A)
+  terminal.plant(renderer.anchor_ids[0], A)
 
   def render():
     visuals = extras.visuals(runtime.visuals(), runtime.active.flower.identifier)
@@ -542,6 +486,8 @@ def test_exported_near_feet_contact_visible_bloom_at_actual_render_scale(viewpor
   near_feet = [foot for foot in contact["feet"] if foot[1] > contact["anchor"][1]]
   assert len(near_feet) == 3
   terminal = KittyScene(viewport)
+  renderer.anchor(renderer.anchor_ids[0], cell)
+  terminal.plant(renderer.anchor_ids[0], cell)
   for _ in range(5):
     advance(runtime, 0.3)
     visuals = runtime.visuals()

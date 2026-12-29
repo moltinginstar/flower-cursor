@@ -37,6 +37,7 @@ class OutputArbiter:
     self._listeners: list[Callable[[Event], object]] = []
     if on_event is not None:
       self._listeners.append(on_event)
+    self.on_error: Callable[[Exception], object] | None = None
     self._framer = VTFramer()
     self._transfer_since: float | None = None
     # The child chunk being dispatched, how much of it is already spliced
@@ -48,6 +49,11 @@ class OutputArbiter:
   def add_listener(self, listener: Callable[[Event], object]) -> None:
     """Subscribe to the sequences the framer recognizes in the child stream."""
     self._listeners.append(listener)
+
+  @property
+  def trail(self) -> tuple[int, int, bool]:
+    """Characters printed, cursor moves, and whether a character came last."""
+    return self._framer.printed, self._framer.moved, self._framer.after_character
 
   @property
   def can_write(self) -> bool:
@@ -132,12 +138,14 @@ class OutputArbiter:
       self._write(cancel)
 
   def _dispatch(self, event: Event) -> None:
+    # What the child writes must reach the terminal whatever we make of it.
     for listener in self._listeners:
-      listener(event)
+      try:
+        listener(event)
+      except Exception as error:  # noqa: BLE001
+        if self.on_error is not None:
+          self.on_error(error)
 
   def _track_transfer(self) -> None:
-    if self._framer.in_graphics_transfer:
-      if self._transfer_since is None:
-        self._transfer_since = self._clock()
-    else:
-      self._transfer_since = None
+    # Counted from the last bytes seen: a long upload is not a stuck one.
+    self._transfer_since = self._clock() if self._framer.in_graphics_transfer else None

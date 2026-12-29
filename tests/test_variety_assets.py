@@ -10,8 +10,8 @@ import pytest
 from PIL import Image, ImageChops
 
 from flower_cursor.bee_art import ASSETS as BEE_ASSETS
+from flower_cursor.compositor import DOWNSCALE
 from flower_cursor.geometry import FlowerLayout, ViewportGeometry
-from flower_cursor.graphics_renderer import DOWNSCALE
 from flower_cursor.layered import BeeVisual, LayeredCompositor, LayeredRuntime, LayeredVisual
 from flower_cursor.lifecycle import CursorCell
 from flower_cursor.observer import FLOWER_MANIFESTS

@@ -237,10 +237,12 @@ def test_crops_keep_only_the_drawn_rectangle_and_draw_the_same_frames(manifest):
       runtime.update(1 / 60)
       drawn.extend(compositor.frame(v).tobytes() for v in runtime.visuals())
     frames.append(drawn)
+    kept = {image.size for image in compositor._layers.values()}
     if crop:
-      assert {image.size for image in compositor._images.values()} == {(8, 9)}
+      # The crop, and the pixels around it that scaling reads.
+      assert all(width < 32 and height < 32 for width, height in kept)
     else:
-      assert compositor._crops == {}
+      assert kept == {(32, 32)}
   assert frames[0] == frames[1]
 
 

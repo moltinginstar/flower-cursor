@@ -3,6 +3,7 @@
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -24,7 +25,6 @@ from flower_cursor.drawing import LocalDrawing, Recipe
 from flower_cursor.lifecycle import CursorCell
 from flower_cursor.mixer import Mixer
 from flower_cursor.observer import DEFAULT_MANIFEST
-from flower_cursor.screen_resets import ScreenResets
 
 RECIPE = Recipe(
   flowers=((str(DEFAULT_MANIFEST), None),),
@@ -44,22 +44,6 @@ def test_a_message_survives_the_wire_whole():
     left.close()
     with pytest.raises(wire.WireError):
       wire.receive(right)
-
-
-@pytest.mark.parametrize(
-  ("chunks", "expected"),
-  [
-    ([b"hello\x1b[2Jworld"], [b"\x1b[2J"]),
-    ([b"\x1b[?10", b"49h"], [b"\x1b[?1049h"]),
-    ([b"\x1b[?25l\x1b[?1;47h"], [b"\x1b[?1;47h"]),
-    ([b"\x1bc", b"\x1b[3J\x1b[22J"], [b"\x1bc", b"\x1b[3J", b"\x1b[22J"]),
-    ([b"\x1b[J\x1b[1J\x1b[!p"], []),
-  ],
-)
-def test_the_wrapper_sees_the_same_resets_the_renderer_does(chunks, expected):
-  resets = ScreenResets()
-  found = [sequence for chunk in chunks for sequence in resets.feed(chunk)]
-  assert found == expected
 
 
 class FakeDevice:
@@ -143,80 +127,79 @@ def renderer():
   assert exited == [0], "the renderer did not leave once its windows had"
 
 
-def remote(directory, written, reported=None, fallback=None):
-  accepted = shared.connect(RECIPE, directory=directory, tag="test", timeout=5)
-  assert accepted is not None
-  return shared.RemoteDrawing(
-    *accepted,
-    written.extend,
-    report=(reported if reported is not None else []).append,
-    fallback=fallback or (lambda: pytest.fail("fell back")),
-  )
+class Remote:
+  """A window's end of the connection, doing what `RendererLink` does but waiting."""
+
+  def __init__(self, directory) -> None:
+    accepted = shared.connect(RECIPE, directory=directory, tag="test", timeout=5)
+    assert accepted is not None
+    self.connection, self.hello = accepted
+    self.anchor = self.hello["anchors"][0]
+    self.events = []
+    self.written = bytearray()
+    self.state = {}
+
+  def move_to(self, cell, cell_anchor=0.0) -> None:
+    self.events.append(["move", cell.row, cell.column, cell_anchor, self.anchor, 0])
+
+  def wither(self) -> None:
+    self.events.append(["wither"])
+
+  def tick(self, cell, *, drawing=True, cells=(), anchors=()) -> None:
+    events, self.events = self.events, []
+    request = {"t": "tick", "ev": events, "d": 1 / 60, "cell": [cell.row, cell.column], "vp": SIZE}
+    declared = {"cells": [[each.row, each.column] for each in cells], "anchors": anchors}
+    wire.send(self.connection, {**request, "drawing": drawing, **declared})
+    self.state, graphics = wire.receive(self.connection)
+    self.written += graphics
+
+  def close(self) -> None:
+    self.connection.close()
 
 
-def test_a_window_is_drawn_by_the_renderer_and_cleans_up_through_it(renderer):
-  written = bytearray()
-  drawing = remote(renderer, written)
+def test_a_window_is_drawn_by_the_renderer(renderer):
+  drawing = Remote(renderer)
   drawing.move_to(CursorCell(5, 10))
-  assert drawing.wants_tick(), "a queued move is something to draw"
   for _ in range(20):
-    drawing.tick(1 / 60, CursorCell(5, 10), SIZE, True, ())
-  assert b"\x1b_G" in written and b"a=T" in written
-  assert drawing.wants_tick()
-  drawn = len(written)
-  drawing.close()
-  assert b"a=d" in written[drawn:]
+    drawing.tick(CursorCell(5, 10))
+  assert b"a=T" in drawing.written
+  assert drawing.state["shown"] and drawing.state["wants"]
+  first, last = drawing.hello["first"], drawing.hello["last"]
+  assert all(first <= int(found) <= last for found in re.findall(rb"[,;]i=(\d+)", drawing.written))
   drawing.close()
 
 
 def test_the_renderer_draws_what_this_process_would_have(renderer):
   """Frame for frame the same bytes, image ids aside."""
-  import re
-
-  written = bytearray()
-  drawing = remote(renderer, written)
+  remote = Remote(renderer)
   here = bytearray()
   local = LocalDrawing(RECIPE, here.extend, report=print)
-  for target in (drawing, local):
-    target.move_to(CursorCell(5, 10))
-    for _ in range(10):
-      target.tick(1 / 60, CursorCell(5, 10), SIZE, True, ())
-    # The program picks a block, and declares a cursor of each shape.
-    target.move_to(CursorCell(5, 10), 0.5)
-    for _ in range(10):
-      target.tick(1 / 60, CursorCell(5, 10), SIZE, True, (CursorCell(7, 1), CursorCell(8, 1)), (0.5, 0.0))
-    target.wither()
-    for _ in range(10):
-      target.tick(1 / 60, CursorCell(5, 10), SIZE, False, ())
-  drawing.close()
+  anchor = local.renderer.anchor_ids[0]
+  cell, others = CursorCell(5, 10), (CursorCell(7, 1), CursorCell(8, 1))
+  remote.move_to(cell)
+  local.move_to(cell, 0.0, anchor)
+  for _ in range(10):
+    remote.tick(cell)
+    local.tick(1 / 60, cell, SIZE, True, (), ())
+  # The program picks a block, and declares a cursor of each shape.
+  remote.move_to(cell, 0.5)
+  local.move_to(cell, 0.5, anchor)
+  for _ in range(10):
+    remote.tick(cell, cells=others, anchors=(0.5, 0.0))
+    local.tick(1 / 60, cell, SIZE, True, others, (0.5, 0.0))
+  remote.wither()
+  local.wither()
+  for _ in range(10):
+    remote.tick(cell, drawing=False)
+    local.tick(1 / 60, cell, SIZE, False, (), ())
+  remote.close()
   local.close()
 
   def without_ids(data):
-    return re.sub(rb"i=\d+", b"i=?", bytes(data))
+    return re.sub(rb"([iP])=\d+", rb"\1=?", bytes(data))
 
-  assert without_ids(written) == without_ids(here)
-
-
-def test_a_renderer_that_goes_away_leaves_the_window_drawing_for_itself(renderer):
-  written = bytearray()
-  built = []
-
-  def fallback():
-    built.append(LocalDrawing(RECIPE, written.extend, report=print))
-    return built[-1]
-
-  drawing = remote(renderer, written, fallback=fallback)
-  drawing.tick(1 / 60, CursorCell(5, 10), SIZE, True, ())
-  first, last = drawing._images
-  # The renderer's end of this window's connection closes under it.
-  drawing._connection.shutdown(socket.SHUT_RDWR)
-  drawing.move_to(CursorCell(6, 10), 0.5)
-  drawing.tick(1 / 60, CursorCell(6, 10), SIZE, True, ())
-  assert shared.delete_range(first, last) in written
-  assert built and drawing.local is built[0]
-  assert built[0].runtime.active is not None, "the queued move was not replayed"
-  assert built[0].runtime.visuals()[-1].cell_anchor == 0.5
-  drawing.close()
+  sent = without_ids(remote.written)
+  assert sent and without_ids(here).startswith(sent)
 
 
 def test_a_window_the_renderer_cannot_draw_is_refused_not_hung(renderer):
@@ -227,18 +210,19 @@ def test_a_window_the_renderer_cannot_draw_is_refused_not_hung(renderer):
     unique_flowers=1,
     volume=0.0,
   )
-  assert shared.connect(broken, directory=renderer, tag="test", timeout=2) is None
+  with pytest.raises(shared.RendererRefused):
+    shared.connect(broken, directory=renderer, tag="test", timeout=2)
 
 
 def test_a_directory_others_can_write_to_is_not_used(tmp_path):
   directory = tmp_path / "open"
   directory.mkdir()
   directory.chmod(0o777)
-  assert shared.connect(RECIPE, directory=directory, tag="test", timeout=1) is None
+  assert shared._connect_shared(RECIPE, directory, "test", time.monotonic() + 1) is None
   assert list(directory.iterdir()) == []
 
 
-def test_off_means_in_process(monkeypatch):
+def test_off_means_a_renderer_per_window(monkeypatch):
   assert shared.runtime_directory({"FLOWER_CURSOR_DAEMON": "off"}) is None
   assert shared.runtime_directory({"FLOWER_CURSOR_DAEMON": "/x"}) == Path("/x")
   default = shared.runtime_directory({})
@@ -318,14 +302,30 @@ def _window(tmp_path, environment):
 def _renderer_pid(directory):
   locks = list(directory.glob("*.lock"))
   assert len(locks) == 1, locks
-  return int(locks[0].read_text().split()[0])
+  # The lock is taken a moment before the process id is written into it.
+  deadline = time.monotonic() + 5
+  while not (written := locks[0].read_text().split()) and time.monotonic() < deadline:
+    time.sleep(0.01)
+  return int(written[0])
 
 
-def test_a_socket_path_too_long_to_bind_draws_in_process_at_once(tmp_path):
+def test_a_socket_path_too_long_to_bind_is_given_up_on_at_once(tmp_path):
   directory = tmp_path / ("x" * 100)
   started = time.monotonic()
-  assert shared.connect(RECIPE, directory=directory, tag="test", timeout=5) is None
+  assert shared._connect_shared(RECIPE, directory, "test", started + 5) is None
   assert time.monotonic() - started < 1
+
+
+def test_a_window_that_cannot_share_gets_a_renderer_that_leaves_with_it(tmp_path):
+  accepted = shared.connect(RECIPE, directory=tmp_path / ("x" * 100), tag="test", timeout=5)
+  assert accepted is not None
+  connection, hello = accepted
+  assert hello["anchors"][0] == hello["first"]
+  # Its end closes once it has read that ours did.
+  connection.shutdown(socket.SHUT_WR)
+  connection.settimeout(5)
+  assert connection.recv(1) == b""
+  connection.close()
 
 
 def test_two_real_windows_share_one_renderer_and_one_audio_device(tmp_path):
@@ -394,25 +394,6 @@ def test_two_real_windows_share_one_renderer_and_one_audio_device(tmp_path):
     shutil.rmtree(directory.parent, ignore_errors=True)
 
 
-def test_a_lost_renderer_with_nothing_to_fall_back_on_leaves_the_session_alone(renderer):
-  written = bytearray()
-  reported = []
-
-  def fallback():
-    raise RuntimeError("no Pillow here")
-
-  drawing = remote(renderer, written, reported, fallback=fallback)
-  first, last = drawing._images
-  drawing._connection.shutdown(socket.SHUT_RDWR)
-  drawing.tick(1 / 60, CursorCell(5, 10), SIZE, True, ())
-  drawing.tick(1 / 60, CursorCell(5, 10), SIZE, True, ())
-  assert shared.delete_range(first, last) in written
-  assert isinstance(drawing.local, shared._Inert)
-  assert any("no Pillow here" in message for message in reported)
-  assert not drawing.wants_tick()
-  drawing.close()
-
-
 def test_rebuilt_artwork_gets_a_renderer_of_its_own(monkeypatch, tmp_path):
   package = tmp_path / "package"
   (package / "assets" / "rose").mkdir(parents=True)
@@ -456,14 +437,15 @@ def test_a_renderer_that_cannot_start_is_given_up_on_at_once(monkeypatch):
 def test_a_renderer_whose_socket_is_cleaned_away_listens_again(monkeypatch, renderer):
   # Only the running renderer may answer; a spawned one would outlive the test.
   monkeypatch.setattr(shared, "_spawn", lambda directory, tag: None)
-  written = bytearray()
-  staying = remote(renderer, written)
+  staying = Remote(renderer)
   (renderer / "test.sock").unlink()
-  remote(renderer, written).close()
+  Remote(renderer).close()
   staying.close()
 
 
 def test_a_renderer_waits_for_one_that_is_leaving(monkeypatch):
+  # As above: only the one this test starts.
+  monkeypatch.setattr(shared, "_spawn", lambda directory, tag: None)
   directory = Path(tempfile.mkdtemp(prefix="fc-", dir="/tmp"))
   try:
     with open(directory / "test.lock", "a+") as leaving:
@@ -477,8 +459,7 @@ def test_a_renderer_waits_for_one_that_is_leaving(monkeypatch):
       time.sleep(0.5)
       assert not (directory / "test.sock").exists()
     # The old renderer's lock is gone; the new one takes over and serves.
-    drawing = remote(directory, bytearray())
-    drawing.close()
+    Remote(directory).close()
     thread.join(timeout=10)
     assert exited == [0]
   finally:

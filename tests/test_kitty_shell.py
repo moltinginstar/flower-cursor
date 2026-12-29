@@ -8,6 +8,8 @@ the launch itself. These tests pin the shape of that launch.
 import os
 from pathlib import Path
 
+import pytest
+
 from flower_cursor.kitty_shell import kitten_executable, shell_command, user_shell
 
 
@@ -19,8 +21,22 @@ def _kitten(tmp_path: Path, relative: str) -> Path:
   return path
 
 
-def test_the_shell_comes_from_the_environment() -> None:
-  assert user_shell({"SHELL": "/usr/bin/fish"}) == "/usr/bin/fish"
+def test_the_shell_comes_from_the_environment(tmp_path: Path) -> None:
+  fish = _kitten(tmp_path, "bin/fish")
+  assert user_shell({"SHELL": str(fish)}) == str(fish)
+
+
+@pytest.mark.parametrize("what", ["missing", "folder", "not executable"])
+def test_a_shell_that_cannot_run_is_passed_over_for_one_that_can(tmp_path: Path, what: str) -> None:
+  """The window's only program is this one, so naming a dead one would close it."""
+  shell = tmp_path / "zsh"
+  if what == "folder":
+    shell.mkdir()
+  elif what == "not executable":
+    shell.write_text("#!/bin/sh\n")
+  resolved = user_shell({"SHELL": str(shell)})
+  assert resolved != str(shell)
+  assert os.access(resolved, os.X_OK) and Path(resolved).is_file()
 
 
 def test_our_own_launcher_is_never_taken_for_a_shell() -> None:

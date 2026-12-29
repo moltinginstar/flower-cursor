@@ -26,3 +26,6 @@ class FlowerVisual:
   appearance: object | None = None
   # How far across its cell the flower is rooted, in cell widths.
   cell_anchor: float = 0.0
+  # Whether a cursor is in the cell now. A flower whose cursor has left stays
+  # with the text it was growing on.
+  live: bool = True

@@ -67,8 +67,15 @@ def test_framer_reports_the_childs_use_of_the_mode() -> None:
   assert events(b"\x1b[?1004l") == [FocusReporting(enabled=False)]
 
 
-def test_a_bundled_screen_switch_still_reports_the_switch() -> None:
-  assert events(b"\x1b[?1004;1049h") == [AltScreenChange(active=True, saves_cursor=True)]
+def test_a_mode_list_reports_every_mode_in_it() -> None:
+  bundled = events(b"\x1b[?1004;1049h")
+  assert len(bundled) == 2
+  assert AltScreenChange(active=True, saves_cursor=True) in bundled
+  assert FocusReporting(enabled=True) in bundled
+
+
+def test_a_terminal_reset_ends_the_childs_use_of_the_mode() -> None:
+  assert FocusReporting(enabled=False) in events(b"\x1bc")
 
 
 def test_an_unconfirmed_window_gives_up_its_focus_after_the_grace() -> None:

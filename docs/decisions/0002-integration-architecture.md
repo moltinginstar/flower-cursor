@@ -27,7 +27,7 @@ reach Kitty through the child's output stream, so the PTY wrapper stays.
 
 ## What the wrapper has to get right
 
-Two problems come with standing in the child's stream.
+Four problems come with standing in the child's stream.
 
 1. **Framing.** Graphics injected in the middle of an OSC (clipboard, hyperlinks, cwd), a DCS
    (sixel, tmux passthrough, terminfo replies), a CSI split across reads, a two-byte `ESC`
@@ -36,6 +36,12 @@ Two problems come with standing in the child's stream.
 2. **Cursor reports.** Polling with `ESC[6n` and stripping every `ESC[<row>;<col>R` from the
    child's input swallows the replies of applications that ask for their own position, Neovim
    included.
+3. **The cursor.** Drawing at a position means going there and coming back. Saving the cursor to do
+   so (`CSI s`, or DECSC) overwrites the one position a terminal remembers, which the program may
+   have saved for itself.
+4. **Waiting.** A wrapper that blocks on a write, or on a frame, holds up the typing. One that
+   blocks on both sides at once stops for good: a paste into a program that isn't reading leaves no
+   way to deliver the Ctrl+C that would end it.
 
 ## Decision
 
@@ -46,6 +52,9 @@ Two problems come with standing in the child's stream.
 | Output framing             | A VT500-series state machine that frames sequences without emulating them; renderer writes only at a boundary                                                                                           |
 | Slow or large transfers    | Never truncated; the framer knows when a sequence ends                                                                                                                                                  |
 | Drawing transport          | Kitty graphics protocol via the child's stdout                                                                                                                                                          |
+| Drawing position           | An invisible 1×1 image planted at the cursor, which the flower is placed relative to. The cursor is neither moved nor saved, and the flower scrolls with the text it stands on                          |
+| Reading and writing        | Nothing blocks. Bytes for the shell and bytes for Kitty each have a queue, and frames are drawn by another process and written when they arrive                                                         |
+| A failure to draw          | Costs the window its flowers, never its shell: Kitty's own caret comes back                                                                                                                             |
 | Activation                 | Kitty's `shell` option runs the wrapper, so every new window gets a flower; already-open windows are left alone                                                                                         |
 | Remote control             | Not used. It would still be polling (there is no cursor event), it would race the bytes already in the stream the wrapper writes into, and it needs `allow_remote_control` and `listen_on` set globally |
 
@@ -116,7 +125,7 @@ integration is needed:
   cursor shows a copy of the main flower, transmitted once (`a=T`) and placed at each cursor
   (`a=p`, about 60 bytes each)
 - an editor may declare the caret's own cell too (Neovim does). It is reported back like the rest,
-  but gets no second flower. The caret's position is polled, so a new set is only drawn once a
+  but gets no second flower. The caret's position has to be asked for, so a new set is only drawn once a
   position requested after it has arrived; until then the caret could be matched to the wrong cursor
 - while the number of cursors stays the same, flowers follow them in screen order; when some are
   added or removed, the rest are matched, still in order, to whichever cells move them least

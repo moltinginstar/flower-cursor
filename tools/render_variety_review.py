@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from flower_cursor.graphics_renderer import DOWNSCALE
+from flower_cursor.compositor import DOWNSCALE
 from flower_cursor.layered import LayeredCompositor, LayeredRuntime, LayeredVisual
 from flower_cursor.runtime import CursorCell
 

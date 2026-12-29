@@ -10,6 +10,10 @@ from PIL import Image
 from .pose_library import PoseAsset
 from .runtime import FlowerVisual
 
+# The filter that shrinks authored artwork to the size it is shown. BOX costs a
+# third of LANCZOS, and side by side in Kitty I could not tell them apart.
+DOWNSCALE = Image.Resampling.BOX
+
 
 def blend_samples(
   samples: Iterable[tuple[PoseAsset, float]],
@@ -36,9 +40,11 @@ def blend_samples(
 class FrameCompositor(Protocol):
   @property
   def canvas_scale(self) -> int:
-    """Canvas pixels drawn per terminal pixel, for the renderer's layout."""
+    """How many times the cells' own size the image is, for the layout."""
     ...
 
-  def frame(self, visual: FlowerVisual, duration: float = 1 / 60) -> Image.Image: ...
+  def frame(
+    self, visual: FlowerVisual, duration: float = 1 / 60, size: tuple[int, int] | None = None
+  ) -> Image.Image: ...
 
   def retain(self, identifiers: set[int]) -> None: ...

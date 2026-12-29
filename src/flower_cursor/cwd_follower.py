@@ -50,15 +50,20 @@ def _path_from_url(raw: bytes) -> str | None:
     url = raw.decode("utf-8")
   except UnicodeDecodeError:
     return None
-  parts = urlsplit(url)
+  try:
+    parts = urlsplit(url)
+    hostname = parts.hostname
+  except ValueError:  # an address with a bracket left open, say
+    return None
   if parts.scheme and parts.scheme != "file":
     return None
   # A hostname that is not ours means the shell is somewhere else entirely
   # (over ssh, say), and its path is meaningless here. Kitty makes the same
   # distinction with `child_is_remote`.
-  if parts.hostname and not _is_local(parts.hostname):
+  if hostname and not _is_local(hostname):
     return None
-  return unquote(parts.path) or None
+  path = unquote(parts.path)
+  return path if path and "\0" not in path else None
 
 
 def _is_local(hostname: str) -> bool:

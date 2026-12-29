@@ -157,7 +157,13 @@ def test_screen_erasures_that_drop_extra_cursors_are_reported() -> None:
   assert _events(b"\x1b[2J") == [ScreenErased()]
   assert _events(b"\x1b[3J") == [ScreenErased()]
   assert _events(b"\x1b[22J") == [ScreenErased()]
-  assert _events(b"\x1bc") == [ScreenErased(), CursorVisibility(visible=True), CursorStyle(0)]
+  # A reset ends focus reporting as well, whoever had asked for it.
+  assert set(_events(b"\x1bc")) == {
+    ScreenErased(),
+    CursorVisibility(visible=True),
+    CursorStyle(0),
+    FocusReporting(enabled=False),
+  }
   # A line-scoped erase leaves the extra cursors alone.
   assert _events(b"\x1b[0J") == []
   assert _events(b"\x1b[J") == []
@@ -169,7 +175,7 @@ def test_screen_erasures_that_drop_extra_cursors_are_reported() -> None:
   assert _events(b"\x1b[?0J") == []
   # DECSTR leaves the screen itself alone, so it is not a full reset.
   assert _events(b"\x1b[!p") == [
-    ScreenErased(),
+    ScreenErased(soft=True),
     CursorVisibility(visible=True),
     CursorStyle(0),
   ]
@@ -184,10 +190,10 @@ def test_cursor_visibility_requests_are_reported() -> None:
     CursorVisibility(visible=False),
   ]
   assert _events(b"\x1b[?12;25h") == [CursorVisibility(visible=True)]
-  assert _events(b"\x1b[?1004;25h") == [
+  assert set(_events(b"\x1b[?1004;25h")) == {
     FocusReporting(enabled=True),
     CursorVisibility(visible=True),
-  ]
+  }
   # Split across reads, and the unmarked mode 25 that is not DECTCEM at all.
   assert _events(b"\x1b[?2", b"5l") == [CursorVisibility(visible=False)]
   assert _events(b"\x1b[25l") == []
@@ -195,6 +201,7 @@ def test_cursor_visibility_requests_are_reported() -> None:
   assert _events(b"\x1b[?25l\x1bc") == [
     CursorVisibility(visible=False),
     ScreenErased(),
+    FocusReporting(enabled=False),
     CursorVisibility(visible=True),
     CursorStyle(0),
   ]

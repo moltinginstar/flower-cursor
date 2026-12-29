@@ -8,9 +8,9 @@ about the variables set their own with `monkeypatch.setenv`, which still works
 on top of this, and children spawned through `subprocess` inherit the cleared
 environment the same way the test process has it.
 
-The one variable set here is the shared renderer's: off, so a test draws in
-the process it is watching and never starts, or talks to, the renderer the
-developer's own windows are using. Tests of the renderer point it at a
+The one variable set here is the shared renderer's: off, so a window under
+test starts a renderer of its own, which leaves when the window does, and never
+talks to the one the developer's own windows are using. Tests of the renderer point it at a
 directory of their own.
 """
 

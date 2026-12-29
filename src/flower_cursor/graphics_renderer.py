@@ -4,27 +4,38 @@ from __future__ import annotations
 
 import io
 import math
-import re
 import secrets
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from PIL import Image
 
 from .compositor import FrameCompositor
 from .geometry import FlowerLayout, ViewportGeometry, viewport_crop
-from .kitty_graphics import MAX_IMAGE_ID, delete_image, delete_placement, place_image, transmit_png
+from .kitty_graphics import MAX_IMAGE_ID, Hang, delete_image, delete_placement, place_image, transmit_png
 from .layered import BeeVisual
 from .lifecycle import CursorCell
 from .pose_library import PoseLibrary
 from .runtime import FlowerVisual
 
-# Two ids per flower, alternating so a replacement frame never reuses the id
-# whose data is still on screen. The span bounds how far the allocator below can
-# reach past the renderer's randomly chosen base.
+# How far this window's image ids reach past its randomly chosen base. The first
+# of them name the anchors the wrapper plants; the rest are the flowers', two
+# apiece, alternating so a replacement frame never reuses the id whose data is
+# still on screen.
 _ID_SPAN = 1 << 20
-# The filter that shrinks the supersampled canvas to the cells. BOX costs a
-# third of LANCZOS, and side by side in Kitty I could not tell them apart.
-DOWNSCALE = Image.Resampling.BOX
+ANCHOR_IDS = 1 << 12
+
+
+@dataclass(frozen=True, slots=True)
+class _Anchor:
+  """An invisible pixel in the terminal, and the cell it was planted in.
+
+  Text scrolling by carries the pixel along, and every flower hanging on it.
+  The cell is only where it started, which is what distances from it need.
+  """
+
+  image_id: int
+  cell: CursorCell
 
 
 class FlowerRenderer:
@@ -51,9 +62,10 @@ class FlowerRenderer:
     self._write = write
     self._z_index = z_index
     self._placements: dict[int, tuple[object, bytes, int]] = {}
-    self._buffers = {False: self._placements, True: {}}
-    self._alternate = False
-    self._invalidated: set[bool] = set()
+    self._anchor: _Anchor | None = None
+    # Anchors still in the terminal, and which one each visual hangs on.
+    self._planted: set[int] = set()
+    self._hung: dict[int, _Anchor] = {}
     self._compositor = compositor
     # Supersampling belongs to whoever draws the pixels: a compositor that
     # renders at twice the cells' own resolution is the only part that
@@ -67,7 +79,6 @@ class FlowerRenderer:
     if canvas_scale < 1:
       raise ValueError("canvas scale must be positive")
     self.layout = FlowerLayout(pose_library.root_anchor, columns, rows, anchor_columns, anchor_rows, canvas_scale)
-    self._output_tail = b""
     self._cell_size = (8, 16)
     # Image ids are shared with every other program drawing into this window
     # and the protocol cannot report which are free. A base drawn per
@@ -82,35 +93,36 @@ class FlowerRenderer:
     # appearance -> (pixels, image id) for frames shared by many placements.
     self._shared: dict[object, tuple[bytes, int]] = {}
 
-  def observe_terminal_output(self, data: bytes) -> bool:
-    previous_length = len(self._output_tail)
-    combined = self._output_tail + data
-    # ED 2/3/22 all reach grman_clear in screen.c, and DECSED (`?`-marked)
-    # runs the same erase. DECSTR is deliberately absent: a soft reset drops
-    # the extra cursors but leaves the images alone.
-    resets = re.finditer(rb"\x1b(?:c|\[(?:\??(?:22|2|3)J|\?([0-9;]+)([hl])))", combined)
-    changed = False
-    for match in resets:
-      if match.end() <= previous_length:
-        continue
-      modes, operation = match.groups()
-      if modes is not None:
-        if not {b"47", b"1047", b"1049"}.intersection(modes.split(b";")):
-          continue
-        self._alternate = operation == b"h"
-      elif match.group() == b"\x1bc":
-        self._alternate = False
-        self._invalidated.update((False, True))
-      self._placements = self._buffers[self._alternate]
-      self._invalidated.add(self._alternate)
-      changed = True
-    self._output_tail = combined[-128:]
-    return changed
+  @property
+  def anchor_ids(self) -> tuple[int, int]:
+    return self._image_base, self._image_base + ANCHOR_IDS - 1
 
-  def flush_pending(self) -> None:
-    if self._alternate in self._invalidated:
-      self.clear()
-      self._invalidated.discard(self._alternate)
+  @property
+  def image_ids(self) -> tuple[int, int]:
+    """Every id this renderer or its anchors can use."""
+    return self._image_base, self._image_base + _ID_SPAN - 1
+
+  @property
+  def shown(self) -> bool:
+    return bool(self._placements)
+
+  def anchor(self, image_id: int, cell: CursorCell) -> None:
+    """Hang what is drawn from now on on the anchor planted at *cell*."""
+    self._anchor = _Anchor(image_id, cell)
+    self._planted.add(image_id)
+
+  def forget(self) -> None:
+    """Start over on a screen that no longer has anything of ours on it."""
+    self._placements.clear()
+    self._shared.clear()
+    self._hung.clear()
+    self._planted.clear()
+    self._anchor = None
+    self._image_bases.clear()
+    self._released_bases.clear()
+    self._allocated_bases = 0
+    if self._compositor is not None:
+      self._compositor.retain(set())
 
   def render(
     self,
@@ -123,14 +135,13 @@ class FlowerRenderer:
   ) -> None:
     if self._compositor is None:
       raise ValueError("this renderer was built for layout only and cannot draw")
-    self.flush_pending()
     if viewport is not None:
       cell_size = viewport.cell_size
-    geometry_changed = cell_size is not None and cell_size != self._cell_size
     if cell_size is not None and min(cell_size) > 0:
       self._cell_size = cell_size
-    cell_width, cell_height = self._cell_size
-    width, height = self.layout.size(self._cell_size)
+    size = self.layout.size(self._cell_size)
+    if self._anchor is None:
+      return
     visible_ids: set[int] = set()
     # Visuals that declare the same appearance composite to the same frame;
     # copies of one flower are drawn once and placed many times. The pixels
@@ -139,10 +150,12 @@ class FlowerRenderer:
     drawn: dict[object, tuple[Image.Image, bytes]] = {}
     shared_seen: set[object] = set()
     retired: list[int] = []
+    shared_ids = self._shared_ids
     for visual in visuals:
       if isinstance(visual, BeeVisual):
         if viewport is None:
           continue
+        anchor = self._anchor
         frame = self._compositor.frame(visual, duration)
         left = math.floor(visual.bee.x - frame.width / 2 + 0.5)
         top = math.floor(visual.bee.y - frame.height / 2 + 0.5)
@@ -152,98 +165,63 @@ class FlowerRenderer:
         frame = frame.crop(artwork)
         left += artwork[0]
         top += artwork[1]
-        bounds = viewport_crop((left, top), frame.size, viewport)
-        if bounds is None:
+        if viewport_crop((left, top), frame.size, viewport) is None:
           continue
-        frame = frame.crop(bounds)
-        left += bounds[0]
-        top += bounds[1]
-        anchor_left = min(left, viewport.columns * cell_width - 1)
-        anchor_top = min(top, viewport.rows * cell_height - 1)
-        if (anchor_left, anchor_top) != (left, top):
-          padded = Image.new(
-            "RGBA",
-            (frame.width + left - anchor_left, frame.height + top - anchor_top),
-          )
-          padded.alpha_composite(frame, (left - anchor_left, top - anchor_top))
-          frame = padded
-          left, top = anchor_left, anchor_top
         pixels = frame.tobytes()
         appearance = None
       else:
         memo = drawn.get(visual.appearance) if visual.appearance is not None else None
         if memo is None:
-          frame = self._compositor.frame(visual, duration)
-          frame = frame.convert("RGBa").resize((width, height), DOWNSCALE).convert("RGBA")
+          frame = self._compositor.frame(visual, duration, size)
           memo = (frame, frame.tobytes())
           if visual.appearance is not None:
             drawn[visual.appearance] = memo
         frame, pixels = memo
         left, top = self.layout.origin(visual.cell, self._cell_size, visual.cell_anchor)
-        # Kitty places from a cell, so whatever lies past the top or left
-        # edge is cut off here rather than moving the flower to fit.
-        clipped = left < 0 or top < 0
-        appearance = None if clipped else visual.appearance
-        if clipped:
-          frame = frame.crop((max(0, -left), max(0, -top), width, height))
-          pixels = frame.tobytes()
-          left, top = max(0, left), max(0, top)
-      column, x_offset = divmod(left, cell_width)
-      row, y_offset = divmod(top, cell_height)
-      target = CursorCell(row, column)
-      placement = (target, x_offset, y_offset, frame.size)
+        appearance = visual.appearance
+        anchor = self._anchor if visual.live else self._hung.get(visual.identifier, self._anchor)
+      self._hung[visual.identifier] = anchor
+      # Kitty cuts off whatever hangs past an edge of the window itself.
+      columns, x_offset = divmod(left - anchor.cell.column * self._cell_size[0], self._cell_size[0])
+      rows, y_offset = divmod(top - anchor.cell.row * self._cell_size[1], self._cell_size[1])
+      hang = Hang(anchor.image_id, columns, rows, x_offset, y_offset)
+      placement = (hang, frame.size, self._cell_size)
       visible_ids.add(visual.identifier)
       previous = self._placements.get(visual.identifier)
       shared = None
       if appearance is not None:
         shared = self._shared.get(appearance)
-        if shared is None or shared[0] != pixels or geometry_changed:
+        if shared is None or shared[0] != pixels:
           if shared is not None:
             retired.append(shared[1])
           shared = (pixels, self._next_shared_id(appearance, shared))
           self._transmit(frame, image_id=shared[1], place=False)
           self._shared[appearance] = shared
+          shared_ids.add(shared[1])
         shared_seen.add(appearance)
-      if (
-        not geometry_changed
-        and previous is not None
-        and previous[:2] == (placement, pixels)
-        and (shared is None or previous[2] == shared[1])
-      ):
-        continue
-      self._write(b"\x1b[s")
-      self._move_cursor(target)
       if shared is not None:
         image_id = shared[1]
-        place_image(
-          image_id=image_id,
-          placement_id=visual.identifier,
-          x_offset=x_offset,
-          y_offset=y_offset,
-          z_index=self._z_index,
-          write=self._write,
-        )
+      elif previous is not None and previous[1] == pixels and previous[2] not in shared_ids:
+        image_id = previous[2]
       else:
-        image_base = self._image_base_for(visual.identifier)
-        image_id = image_base if previous is None or previous[2] != image_base else image_base + 1
-        self._transmit(
-          frame,
-          image_id=image_id,
-          placement_id=visual.identifier,
-          x_offset=x_offset,
-          y_offset=y_offset,
-          z_index=self._z_index + int(isinstance(visual, BeeVisual)),
-        )
-      if previous is not None and previous[2] not in retired:
+        base = self._image_base_for(visual.identifier)
+        image_id = base if previous is None or previous[2] != base else base + 1
+      if previous == (placement, pixels, image_id):
+        continue
+      z_index = self._z_index + int(isinstance(visual, BeeVisual))
+      if shared is None and (previous is None or image_id != previous[2]):
+        self._transmit(frame, image_id=image_id, placement_id=visual.identifier, hang=hang, z_index=z_index)
+      else:
+        place_image(image_id=image_id, placement_id=visual.identifier, hang=hang, z_index=z_index, write=self._write)
+      if previous is not None and previous[2] != image_id and previous[2] not in retired:
         delete_placement(
           image_id=previous[2],
           placement_id=visual.identifier,
           # Freeing the data of a shared image would erase every other
           # copy; the retired image is deleted once, below.
-          free_data=shared is None and previous[2] not in self._shared_ids,
+          free_data=previous[2] not in shared_ids,
           write=self._write,
         )
-      self._write(b"\x1b[u")
       self._placements[visual.identifier] = (placement, pixels, image_id)
 
     for identifier in set(self._placements) - visible_ids:
@@ -252,7 +230,7 @@ class FlowerRenderer:
         delete_placement(
           image_id=image_id,
           placement_id=identifier,
-          free_data=image_id not in self._shared_ids,
+          free_data=image_id not in shared_ids,
           write=self._write,
         )
       del self._placements[identifier]
@@ -263,6 +241,13 @@ class FlowerRenderer:
     for image_id in retired:
       # One command removes the image and every placement still on it.
       delete_image(image_id=image_id, write=self._write)
+    self._hung = {identifier: anchor for identifier, anchor in self._hung.items() if identifier in visible_ids}
+    # Last, once nothing hangs on them any more: an anchor takes every image
+    # still on it along.
+    used = {anchor.image_id for anchor in self._hung.values()} | {self._anchor.image_id}
+    for image_id in self._planted - used:
+      delete_image(image_id=image_id, write=self._write)
+    self._planted &= used
     self._compositor.retain(visible_ids)
 
   def clear(self) -> None:
@@ -278,10 +263,9 @@ class FlowerRenderer:
     for appearance, (_, image_id) in tuple(self._shared.items()):
       delete_image(image_id=image_id, write=self._write)
       self._release_image_base(("shared", appearance))
-    self._shared.clear()
-    self._placements.clear()
-    if self._compositor is not None:
-      self._compositor.retain(set())
+    for image_id in self._planted:
+      delete_image(image_id=image_id, write=self._write)
+    self.forget()
 
   @property
   def _shared_ids(self) -> set[int]:
@@ -293,8 +277,7 @@ class FlowerRenderer:
     *,
     image_id: int,
     placement_id: int | None = None,
-    x_offset: int = 0,
-    y_offset: int = 0,
+    hang: Hang | None = None,
     place: bool = True,
     z_index: int | None = None,
   ) -> None:
@@ -304,8 +287,7 @@ class FlowerRenderer:
       buffer.getvalue(),
       image_id=image_id,
       placement_id=placement_id,
-      x_offset=x_offset,
-      y_offset=y_offset,
+      hang=hang,
       place=place,
       z_index=self._z_index if z_index is None else z_index,
       write=self._write,
@@ -323,7 +305,7 @@ class FlowerRenderer:
       if self._released_bases:
         base = self._released_bases.pop()
       else:
-        base = self._image_base + 2 * (self._allocated_bases % (_ID_SPAN // 2))
+        base = self._image_base + ANCHOR_IDS + 2 * (self._allocated_bases % ((_ID_SPAN - ANCHOR_IDS) // 2))
         self._allocated_bases += 1
       self._image_bases[identifier] = base
     return base
@@ -332,6 +314,3 @@ class FlowerRenderer:
     base = self._image_bases.pop(identifier, None)
     if base is not None and base not in self._released_bases:
       self._released_bases.append(base)
-
-  def _move_cursor(self, target: CursorCell) -> None:
-    self._write(f"\x1b[{target.row + 1};{target.column + 1}H".encode("ascii"))

@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -33,14 +32,19 @@ def user_shell(environ: Mapping[str, str] | None = None) -> str:
   """Resolve the user's login shell the way `kitty/constants.py` does."""
   environ = os.environ if environ is None else environ
   shell = environ.get("SHELL") or ""
-  if shell and Path(shell).name not in _OUR_NAMES:
+  if shell and Path(shell).name not in _OUR_NAMES and _runs(shell, environ):
     return shell
   try:
     import pwd
 
-    return pwd.getpwuid(os.geteuid()).pw_shell or "/bin/sh"
+    shell = pwd.getpwuid(os.geteuid()).pw_shell
   except ImportError, KeyError:  # no pwd module, or a uid with no passwd entry
-    return "/bin/sh"
+    shell = ""
+  return shell if shell and _runs(shell, environ) else "/bin/sh"
+
+
+def _runs(shell: str, environ: Mapping[str, str]) -> bool:
+  return shutil.which(shell, path=environ.get("PATH")) is not None
 
 
 def kitten_executable(environ: Mapping[str, str] | None = None) -> str | None:
@@ -85,21 +89,3 @@ def shell_command(environ: Mapping[str, str] | None = None) -> list[str]:
   # `shell` option in kitty.conf, which is this wrapper. Naming the shell
   # outright is what keeps that from recursing.
   return [kitten, "run-shell", "--shell", shell]
-
-
-def exec_fallback(command: list[str]) -> None:
-  """Replace this process with *command*, as a last resort before dying.
-
-  Installed as Kitty's `shell`, this wrapper stands between the user and
-  every new window. Whatever goes wrong here, the window must still come up
-  with a usable shell in it.
-  """
-  try:
-    os.execvp(command[0], command)
-  except OSError:
-    shell = user_shell()
-    try:
-      os.execvp(shell, [shell, "-l", "-i"])
-    except OSError:
-      print(f"flower-cursor: cannot start a shell ({shell})", file=sys.stderr)
-      os._exit(127)

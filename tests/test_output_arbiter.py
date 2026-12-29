@@ -6,9 +6,11 @@ import re
 import pytest
 from PIL import Image
 
-from flower_cursor.kitty_graphics import place_image, transmit_png
+from flower_cursor.kitty_graphics import Hang, place_image, transmit_png
 from flower_cursor.output_arbiter import OutputArbiter
 from flower_cursor.vt_framer import AltScreenChange, CursorVisibility, DeviceStatusQuery
+
+_HANG = Hang(anchor_id=9, columns=0, rows=0)
 
 
 def _png() -> bytes:
@@ -18,8 +20,8 @@ def _png() -> bytes:
 
 
 def test_naive_chunk_forwarding_corrupts_a_split_graphics_command() -> None:
-  child = transmit_png(_png(), image_id=3)
-  flower = place_image(image_id=7, placement_id=7, columns=1, rows=1)
+  child = transmit_png(_png(), image_id=3, hang=_HANG)
+  flower = place_image(image_id=7, placement_id=7, hang=_HANG)
   split = child.index(b";") + 8
   interleaved = child[:split] + flower + child[split:]
   frame = re.search(rb"\x1b_G(.*?)\x1b\\", interleaved, re.DOTALL)
@@ -30,7 +32,7 @@ def test_naive_chunk_forwarding_corrupts_a_split_graphics_command() -> None:
 
 
 def test_split_boundaries_preserve_a_complete_graphics_command() -> None:
-  child = transmit_png(_png(), image_id=3)
+  child = transmit_png(_png(), image_id=3, hang=_HANG)
 
   for split in range(len(child) + 1):
     writes: list[bytes] = []
@@ -75,7 +77,7 @@ def test_writes_are_refused_in_the_middle_of_any_sequence(partial: bytes) -> Non
 
 def test_multipart_transfer_blocks_renderer_output_until_the_final_chunk() -> None:
   child_chunks: list[bytes] = []
-  transmit_png(b"x" * 4096, image_id=3, write=child_chunks.append)
+  transmit_png(b"x" * 4096, image_id=3, hang=_HANG, write=child_chunks.append)
   assert len(child_chunks) == 2
   writes: list[bytes] = []
   arbiter = OutputArbiter(writes.append)
@@ -94,7 +96,7 @@ def test_multipart_transfer_blocks_renderer_output_until_the_final_chunk() -> No
 
 def test_long_multipart_transfers_stream_without_aggregate_buffering() -> None:
   child_chunks: list[bytes] = []
-  transmit_png(b"x" * 10000, image_id=3, write=child_chunks.append)
+  transmit_png(b"x" * 10000, image_id=3, hang=_HANG, write=child_chunks.append)
   writes: list[bytes] = []
   arbiter = OutputArbiter(writes.append)
 
@@ -110,7 +112,7 @@ def test_long_multipart_transfers_stream_without_aggregate_buffering() -> None:
 
 def test_child_queries_and_text_stream_between_multipart_chunks() -> None:
   chunks: list[bytes] = []
-  transmit_png(b"x" * 10000, image_id=3, write=chunks.append)
+  transmit_png(b"x" * 10000, image_id=3, hang=_HANG, write=chunks.append)
   query = b"status\x1b[6n"
   for split in range(len(query) + 1):
     writes: list[bytes] = []
@@ -252,7 +254,7 @@ def test_nothing_follows_a_sequence_inside_an_upload() -> None:
   arbiter = OutputArbiter(writes.append)
   arbiter.add_listener(_hide_behind_shows(arbiter, answers))
   chunks: list[bytes] = []
-  transmit_png(b"x" * 4096, image_id=3, write=chunks.append)
+  transmit_png(b"x" * 4096, image_id=3, hang=_HANG, write=chunks.append)
   first = chunks[0]
 
   arbiter.feed_child(first + b"\x1b[?25h")

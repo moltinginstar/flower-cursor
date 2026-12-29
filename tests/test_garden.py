@@ -6,10 +6,11 @@ from itertools import pairwise
 import pytest
 
 from flower_cursor import check
+from flower_cursor.cursor_shape import EDGE
 from flower_cursor.drawing import LocalDrawing, Recipe
 from flower_cursor.garden import Garden, load_species
 from flower_cursor.geometry import ViewportGeometry
-from flower_cursor.layered import GardenCompositor, LayeredCompositor, LayeredRuntime
+from flower_cursor.layered import ArtworkCache, GardenCompositor, LayeredCompositor, LayeredRuntime
 from flower_cursor.lifecycle import CursorCell
 from flower_cursor.multi_runtime import MultiCursorFlowers
 from flower_cursor.settings import FLOWER_CATALOG, resolve
@@ -175,15 +176,15 @@ def test_a_cycling_recipe_crosses_the_socket_intact():
 def test_a_cycling_window_asks_the_renderer_for_each_species_it_draws():
   asked = []
 
-  def images(manifest, name):
+  def artwork(manifest, name):
     asked.append(name)
-    return {}
+    return ArtworkCache()
 
   recipe = Recipe.from_settings(resolve({"species": "cycle", "bee": "off"}, {}), volume=0.0)
   written = bytearray()
-  drawing = LocalDrawing(recipe, written.extend, report=print, images=images)
+  drawing = LocalDrawing(recipe, written.extend, report=print, artwork=artwork)
   for cell in cells(3):
-    drawing.move_to(cell)
+    drawing.move_to(cell, EDGE, 1)
     for _ in range(5):
       drawing.tick(1 / 60, cell, SIZE, True, ())
   shown = {v.species.name for v in drawing.runtime.visuals()}

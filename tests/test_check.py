@@ -147,5 +147,5 @@ def test_a_broken_install_exits_nonzero(installed: None, monkeypatch: pytest.Mon
 
 def test_the_launcher_is_looked_for_where_install_sh_puts_it() -> None:
   script = (Path(__file__).resolve().parents[1] / "install.sh").read_text(encoding="utf-8")
-  assert f'shell $DIR/kitty/{check.LAUNCHER_NAME}"' in script
+  assert f'"$DIR/kitty/{check.LAUNCHER_NAME}"' in script
   assert "${XDG_DATA_HOME:-$HOME/.local/share}/flower-cursor" in script

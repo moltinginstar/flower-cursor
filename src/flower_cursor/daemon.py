@@ -1,4 +1,4 @@
-"""The shared renderer: one process drawing for every wrapped window of a user.
+"""The renderer: one process drawing for every wrapped window of a user.
 
 A wrapper connects, says which flower it grows, and from then on sends one
 tick per frame; this process runs that window's `LocalDrawing` and replies
@@ -6,11 +6,14 @@ with the graphics bytes it wrote. What every window would otherwise hold its
 own copy of (Pillow, the decoded artwork, the audio device) is held here
 once. See `docs/shared-renderer.md`.
 
-Started by `shared._spawn` as `python -m flower_cursor.daemon DIRECTORY TAG`.
-It forks at once so the window that started it has no child to reap, holds
-an exclusive lock for as long as it listens so two windows opening together
+Started by `shared` as `python -m flower_cursor.daemon DIRECTORY TAG`. It
+forks at once so the window that started it has no child to reap, holds an
+exclusive lock for as long as it listens so two windows opening together
 start one renderer between them, and exits once no window has been connected
 for `IDLE_EXIT` seconds.
+
+A window that cannot use a shared one starts its own with `--fd N`, an
+already connected socket, and that one lives as long as its window.
 """
 
 from __future__ import annotations
@@ -23,11 +26,15 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import wire
 from .drawing import LocalDrawing, Recipe
 from .lifecycle import CursorCell
 from .shared import PROTOCOL
+
+if TYPE_CHECKING:
+  from .layered import ArtworkCache
 
 IDLE_EXIT = 60.0
 # Longer than a renderer takes to leave once it has decided to.
@@ -41,20 +48,22 @@ class _Shared:
     from .mixer import Mixer
 
     self.mixer = Mixer()
-    self._images: dict[tuple[Path, str | None], dict] = {}
+    self._artwork: dict[tuple[Path, str | None], ArtworkCache] = {}
     self._lock = threading.Lock()
     self.clients = 0
     self.idle_since = time.monotonic()
 
-  def images_for(self, manifest: Path, species: str | None) -> dict:
-    """One species' decoded layers, shared by every window that grows it.
+  def artwork_for(self, manifest: Path, species: str | None) -> ArtworkCache:
+    """One species' scaled layers, shared by every window that grows it.
 
     A window under `cycle` or `random` asks for each species the first
     time it draws one, so the renderer holds the species on screen
     anywhere, once each.
     """
+    from .layered import ArtworkCache
+
     with self._lock:
-      return self._images.setdefault((manifest, species), {})
+      return self._artwork.setdefault((manifest, species), ArtworkCache())
 
   def joined(self) -> None:
     with self._lock:
@@ -79,9 +88,9 @@ def _apply(drawing: LocalDrawing, events) -> None:
   for event in events:
     kind = event[0]
     if kind == "move":
-      drawing.move_to(CursorCell(int(event[1]), int(event[2])), float(event[3]))
+      drawing.move_to(CursorCell(int(event[1]), int(event[2])), float(event[3]), int(event[4]), int(event[5]))
     elif kind == "screen":
-      drawing.screen_reset(str(event[1]).encode("latin-1"))
+      drawing.screen_reset()
     elif kind == "wither":
       drawing.wither()
 
@@ -90,8 +99,8 @@ def serve_window(connection: socket.socket, shared: _Shared) -> None:
   """Draw for one window until it says goodbye or goes away.
 
   Anything that goes wrong is this window's alone: the connection closes,
-  the wrapper falls back to drawing for itself, and every other window
-  carries on.
+  the wrapper shows the terminal's own cursor until it has a renderer
+  again, and every other window carries on.
   """
   drawing: LocalDrawing | None = None
   written = bytearray()
@@ -109,19 +118,17 @@ def serve_window(connection: socket.socket, shared: _Shared) -> None:
         written.extend,
         report=said.append,
         open_device=shared.mixer.channel,
-        images=shared.images_for,
+        artwork=shared.artwork_for,
       )
     # Whatever stops this window's flower is the window's to hear about, and
     # must not take the renderer down for every other window it serves.
     except Exception as error:  # noqa: BLE001
       wire.send(connection, {"error": f"{type(error).__name__}: {error}"})
       return
-    from .graphics_renderer import _ID_SPAN
-
-    # The wrapper cannot see which ids the renderer drew with, and needs
-    # them if this process dies with images on its screen.
-    first = drawing.renderer._image_base
-    wire.send(connection, {"first": first, "last": first + _ID_SPAN - 1, "say": said})
+    # The wrapper plants the anchors, and needs every id if this process dies
+    # with images on its screen.
+    first, last = drawing.renderer.image_ids
+    wire.send(connection, {"first": first, "last": last, "anchors": list(drawing.renderer.anchor_ids), "say": said})
     said.clear()
     while True:
       try:
@@ -140,26 +147,21 @@ def serve_window(connection: socket.socket, shared: _Shared) -> None:
           tuple(CursorCell(int(c[0]), int(c[1])) for c in message.get("cells", ())),
           tuple(float(anchor) for anchor in message.get("anchors", ())),
         )
-      elif kind == "close":
-        drawing.close()
-        drawing = None
       wire.send(
         connection,
-        {"wants": drawing is not None and drawing.wants_tick(), "say": said},
+        {"wants": drawing.wants_tick(), "shown": drawing.shown, "say": said},
         bytes(written),
       )
       written.clear()
       said.clear()
-      if drawing is None:
-        return
   # One window's failure must not end the renderer for the others.
   except Exception:  # noqa: BLE001
     traceback.print_exc(file=sys.stderr)
     sys.stderr.flush()
   finally:
     if drawing is not None:
-      # The window went without saying goodbye; its bee must not keep
-      # buzzing. What it drew is its wrapper's to clean up.
+      # The window has gone; its bee must not keep buzzing. What it drew
+      # is its wrapper's to clean up.
       try:
         drawing.close()
       except Exception:  # noqa: BLE001
@@ -244,9 +246,17 @@ def serve(directory: Path, tag: str, *, idle_exit: float = IDLE_EXIT) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-  directory, tag = (sys.argv[1:] if argv is None else argv)[:2]
+  arguments = sys.argv[1:] if argv is None else argv
   if os.fork():
     os._exit(0)
+  if arguments[0] == "--fd":
+    shared = _Shared()
+    try:
+      serve_window(socket.socket(fileno=int(arguments[1])), shared)
+    finally:
+      shared.mixer.close()
+    return 0
+  directory, tag = arguments[:2]
   os.chdir(directory)
   return serve(Path(directory), tag)
 

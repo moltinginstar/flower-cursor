@@ -10,12 +10,51 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+from dataclasses import dataclass
 
 _ESC = b"\x1b"
 _ST = _ESC + b"\\"
 _MAX_ENCODED_CHUNK = 4096
 MAX_IMAGE_ID = 2**32 - 1
 _MAX_ID = MAX_IMAGE_ID
+
+
+# The only placement an anchor's image ever has.
+_ANCHOR_PLACEMENT = 1
+
+
+@dataclass(frozen=True, slots=True)
+class Hang:
+  """Where an image hangs: so many cells from an anchor, plus a few pixels.
+
+  Kitty moves the image with the anchor, so an image placed this way needs
+  no cursor to be put anywhere and follows the text it was placed on.
+  """
+
+  anchor_id: int
+  columns: int
+  rows: int
+  x_offset: int = 0
+  y_offset: int = 0
+
+  @property
+  def parameters(self) -> str:
+    return (
+      f",P={self.anchor_id},Q={_ANCHOR_PLACEMENT},H={self.columns},V={self.rows},X={self.x_offset},Y={self.y_offset}"
+    )
+
+
+def plant_anchor(image_id: int) -> bytes:
+  """Put an invisible pixel at the cursor, for images to hang on."""
+  _validate_id("image_id", image_id)
+  return _graphics_command(f"a=T,f=32,s=1,v=1,i={image_id},p={_ANCHOR_PLACEMENT},C=1,q=2", b"AAAAAA==")
+
+
+def delete_range(first: int, last: int) -> bytes:
+  """Delete every image in a span of ids from the screen that is showing."""
+  _validate_id("first", first)
+  _validate_id("last", last)
+  return _graphics_command(f"a=d,d=R,x={first},y={last},q=2")
 
 
 def _graphics_command(parameters: str, encoded_payload: bytes = b"") -> bytes:
@@ -32,8 +71,7 @@ def transmit_png(
   *,
   image_id: int,
   placement_id: int | None = None,
-  x_offset: int = 0,
-  y_offset: int = 0,
+  hang: Hang | None = None,
   z_index: int = 1,
   place: bool = True,
   write: Callable[[bytes], object] | None = None,
@@ -46,8 +84,8 @@ def transmit_png(
   _validate_id("image_id", image_id)
   if placement_id is not None:
     _validate_id("placement_id", placement_id)
-  if x_offset < 0 or y_offset < 0:
-    raise ValueError("pixel offsets must be non-negative")
+  if place and hang is None:
+    raise ValueError("a placed image needs something to hang on")
   if not png:
     raise ValueError("png must not be empty")
 
@@ -58,10 +96,8 @@ def transmit_png(
     more = offset + len(chunk) < len(encoded)
     if offset == 0:
       placement = f",p={placement_id}" if placement_id is not None else ""
-      pixel_offsets = f",X={x_offset},Y={y_offset}" if x_offset or y_offset else ""
-      parameters = (
-        f"a={'T' if place else 't'},f=100,i={image_id}{placement}{pixel_offsets},C=1,z={z_index},q=2,m={int(more)}"
-      )
+      where = f"{hang.parameters},C=1,z={z_index}" if place and hang is not None else ""
+      parameters = f"a={'T' if place else 't'},f=100,i={image_id}{placement}{where},q=2,m={int(more)}"
     else:
       parameters = f"m={int(more)},q=2"
     command = _graphics_command(parameters, chunk)
@@ -75,27 +111,14 @@ def place_image(
   *,
   image_id: int,
   placement_id: int = 1,
-  columns: int | None = None,
-  rows: int | None = None,
-  x_offset: int = 0,
-  y_offset: int = 0,
+  hang: Hang,
   z_index: int = 1,
   write: Callable[[bytes], object] | None = None,
 ) -> bytes:
-  """Place a transmitted image without changing the terminal cursor position."""
+  """Place a transmitted image, or move the placement it already has."""
   _validate_id("image_id", image_id)
   _validate_id("placement_id", placement_id)
-  if (columns is None) != (rows is None):
-    raise ValueError("columns and rows must be provided together")
-  if columns is not None and rows is not None and (columns < 1 or rows < 1):
-    raise ValueError("columns and rows must be positive")
-  if x_offset < 0 or y_offset < 0:
-    raise ValueError("pixel offsets must be non-negative")
-
-  geometry = f",c={columns},r={rows}" if columns is not None else ""
-  command = _graphics_command(
-    f"a=p,i={image_id},p={placement_id}{geometry},C=1,X={x_offset},Y={y_offset},z={z_index},q=2"
-  )
+  command = _graphics_command(f"a=p,i={image_id},p={placement_id}{hang.parameters},C=1,z={z_index},q=2")
   if write is not None:
     write(command)
   return command

@@ -68,25 +68,17 @@ def test_bundled_runtime_renders_outside_the_checkout(monkeypatch, tmp_path):
 # the artwork it was pointed at, and both of them draw.
 @pytest.mark.parametrize("args", [[], ["--species", str(observer.DEFAULT_MANIFEST)]])
 def test_observer_grows_the_default_flower_or_the_manifest_it_was_given(monkeypatch, args):
-  created = []
-  original = layered.LayeredRuntime
+  windows = []
 
-  def create(manifest, **options):
-    runtime = original(manifest, **options)
-    created.append((manifest, runtime))
-    return runtime
-
-  def run(command, **kwargs):
+  def run(window, command):
+    windows.append(window)
     assert command == ["example-shell"]
-    assert created[0][0] == observer.DEFAULT_MANIFEST
-    kwargs["on_cursor"](CursorCell(4, 8))
-    assert created[0][1].active is not None
-    assert kwargs["hide_cursor"]
     return 0
 
-  monkeypatch.setattr(layered, "LayeredRuntime", create)
-  monkeypatch.setattr(observer, "run", run)
+  monkeypatch.setattr(observer._Window, "run", run)
   assert observer.main([*args, "--", "example-shell"]) == 0
+  ((manifest, _),) = windows[0].link._recipe.flowers
+  assert Path(manifest) == observer.DEFAULT_MANIFEST
 
 
 def test_the_console_entrypoint_passes_its_arguments_through_untouched(monkeypatch):

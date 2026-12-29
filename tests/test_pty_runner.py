@@ -8,8 +8,7 @@ import sys
 import termios
 import time
 
-from flower_cursor.cursor_visibility import CURSOR_HIDE, CURSOR_SHOW
-from flower_cursor.kitty_graphics import transmit_png
+from flower_cursor.kitty_graphics import Hang, transmit_png
 
 # The wrapper polls with DECXCPR; an application asks with plain DSR. The two
 # are distinct byte strings, which is what keeps their replies from crossing.
@@ -39,14 +38,12 @@ def _run_graphics_child(chunks: list[bytes], *, query_between_chunks: bool = Fal
   )
   runner_code = f"""
 import sys
+from flower_cursor.byte_queue import ByteQueue
 from flower_cursor.output_arbiter import OutputArbiter
 from flower_cursor.pty_runner import run
 
-def write_output(data):
-    sys.stdout.buffer.write(data)
-    sys.stdout.buffer.flush()
-
-arbiter = OutputArbiter(write_output)
+outgoing = ByteQueue()
+arbiter = OutputArbiter(outgoing.append)
 seen_child = False
 wrote_tick = False
 
@@ -64,10 +61,10 @@ raise SystemExit(run(
     [sys.executable, "-c", {child_code!r}],
     on_output=on_output,
     on_tick=on_tick,
+    outgoing=outgoing,
     output_arbiter=arbiter,
     query_interval=0.01,
     tick_interval=0.01,
-    hide_cursor=True,
 ))
 """
   master_fd, slave_fd = pty.openpty()
@@ -113,7 +110,7 @@ raise SystemExit(run(
   return bytes(output), returncode, queries_seen, stderr
 
 
-def test_cursor_reports_keep_query_order_and_discard_previous_screen_generation() -> None:
+def test_each_cursor_report_comes_back_with_the_token_of_its_own_question() -> None:
   child_code = (
     "import os,time,select,tty; tty.setraw(0); time.sleep(0.08); "
     "os.write(1,b'\\x1b[?1049h'); time.sleep(0.08); "
@@ -125,10 +122,15 @@ def test_cursor_reports_keep_query_order_and_discard_previous_screen_generation(
   runner_code = f"""
 import sys
 from flower_cursor.pty_runner import run
+switched = False
+def on_output(data):
+    global switched
+    switched = switched or b'\\x1b[?1049h' in data
 raise SystemExit(run(
     [sys.executable, '-c', {child_code!r}],
-    on_output=lambda data: b'\\x1b[?1049h' in data,
-    on_cursor=lambda cell: print(f'CURSOR={{cell.row}},{{cell.column}}', file=sys.stderr),
+    before_query=lambda: (b'', switched),
+    on_output=on_output,
+    on_cursor=lambda cell, token: print(f'{{token}}={{cell.row}},{{cell.column}}', file=sys.stderr),
     query_interval=0.01,
 ))
 """
@@ -184,8 +186,8 @@ raise SystemExit(run(
     os.close(master_fd)
   assert returncode == 0, stderr.decode()
   assert b"CHILD_OK" in output
-  assert stderr.splitlines()
-  assert set(stderr.splitlines()) == {b"CURSOR=9,19"}
+  # The answer the child asked for in between is its own, and moves nobody up.
+  assert set(stderr.splitlines()) == {b"False=0,0", b"True=9,19"}
 
 
 def test_runner_does_not_spin_on_expired_deadlines_while_output_is_blocked() -> None:
@@ -237,7 +239,7 @@ raise SystemExit(code)
 
 def test_child_cursor_query_completes_without_aborting_a_multipart_upload() -> None:
   chunks: list[bytes] = []
-  transmit_png(b"x" * 4096, image_id=3, write=chunks.append)
+  transmit_png(b"x" * 4096, image_id=3, hang=Hang(9, 0, 0), write=chunks.append)
   output, returncode, _, stderr = _run_graphics_child(chunks, query_between_chunks=True)
   assert returncode == 0, stderr.decode()
   first = output.find(chunks[0])
@@ -250,16 +252,14 @@ def test_child_cursor_query_completes_without_aborting_a_multipart_upload() -> N
 
 def test_runner_waits_for_split_multipart_child_graphics_before_ticking() -> None:
   chunks: list[bytes] = []
-  transmit_png(b"x" * 4096, image_id=3, write=chunks.append)
+  transmit_png(b"x" * 4096, image_id=3, hang=Hang(9, 0, 0), write=chunks.append)
   output, returncode, queries_seen, stderr = _run_graphics_child(chunks)
 
   assert returncode == 0, stderr.decode()
   first = output.find(chunks[0])
   second = output.find(chunks[1])
   marker = output.find(b"FLOWER")
-  assert output.startswith(CURSOR_HIDE)
   assert 0 <= first < second < marker
-  assert output.rfind(CURSOR_SHOW) > marker
   assert queries_seen > 0
 
 
@@ -277,7 +277,7 @@ import sys
 from flower_cursor.pty_runner import run
 raise SystemExit(run(
     [sys.executable, '-c', {child_code!r}],
-    on_cursor=lambda cell: print(f'CURSOR={{cell.row}},{{cell.column}}', file=sys.stderr),
+    on_cursor=lambda cell, _token: print(f'CURSOR={{cell.row}},{{cell.column}}', file=sys.stderr),
     query_interval=0.01,
 ))
 """
@@ -373,11 +373,23 @@ raise SystemExit(run([sys.executable, '-c', {script!r}], query_interval=0.05))
   assert b"(24, 80, 640, 384)" in output, bytes(output[-300:])
 
 
+def _printing(seconds: float) -> str:
+  """A child that keeps moving the caret for so long."""
+  return (
+    "import os,time\n"
+    f"end = time.monotonic() + {seconds}\n"
+    "while time.monotonic() < end:\n"
+    "  os.write(1, b'.')\n"
+    "  time.sleep(0.005)\n"
+  )
+
+
 def test_unfocused_window_ticks_until_its_flowers_have_gone_then_stops() -> None:
   # The wrapper does not know what "gone" means; it asks, and the answer here
   # is a fixed number of frames standing in for the wither.
   leaving_frames = 5
-  child_code = "import time; time.sleep(1.0)"
+  # The caret is only asked after once something could have moved it.
+  child_code = _printing(1.0)
   runner_code = f"""
 import sys
 from flower_cursor.focus import FocusFilter
@@ -462,7 +474,7 @@ def _run_with_grace(keys: list[tuple[float, bytes]]) -> tuple[bytes, int, int]:
   Returns what it said on stderr, how many cursor queries it made, and how
   many of them came after it gave up its focus.
   """
-  child_code = "import time; time.sleep(1.2)"
+  child_code = _printing(1.2)
   runner_code = f"""
 import sys
 from flower_cursor.focus import FocusFilter

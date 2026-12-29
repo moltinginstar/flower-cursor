@@ -2,6 +2,7 @@ import array
 import math
 import random
 import threading
+import time
 
 import pytest
 
@@ -341,7 +342,6 @@ def drive(tmp_path, *, backend: bool):
   import subprocess
   import sys
   import termios
-  import time
 
   environment = dict(os.environ, PYTHONPATH=str(tmp_path))
   if backend:
@@ -398,7 +398,13 @@ def test_the_real_wrapper_opens_the_backend_and_feeds_it_the_bee(tmp_path):
   assert code == 0, stderr
   # The bee was actually drawn, so there was something to hear.
   assert b"p=2" in output
-  log = (tmp_path / "device.log").read_text().splitlines()
+  # The renderer is a process of its own, and closes the device just after the window goes.
+  deadline = time.monotonic() + 5
+  while True:
+    log = (tmp_path / "device.log").read_text().splitlines()
+    if log[-1] == "stopped" or time.monotonic() > deadline:
+      break
+    time.sleep(0.02)
   assert log[0] == "opened SIGNED16 1 22050"
   assert [line for line in log if line == "frames 960"]
   assert log[-1] == "stopped"
