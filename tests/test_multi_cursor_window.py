@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from flower_cursor import observer
+from flower_cursor.cursor_shape import EDGE, MIDDLE
 from flower_cursor.lifecycle import CursorCell
 from flower_cursor.multi_cursor import CLEAR_ALL
 
@@ -15,13 +16,15 @@ from flower_cursor.multi_cursor import CLEAR_ALL
 class _Drawing:
   def __init__(self) -> None:
     self.frames: list[tuple[CursorCell | None, tuple[CursorCell, ...]]] = []
+    self.anchors: list[tuple[float, tuple[float, ...]]] = []
 
   def move_to(self, cell: CursorCell) -> None: ...
 
   def screen_reset(self, sequence: bytes) -> None: ...
 
-  def tick(self, duration, cell, window_size, visible, cells) -> None:
+  def tick(self, duration, cell, window_size, visible, cells, anchor, anchors) -> None:
     self.frames.append((cell, cells))
+    self.anchors.append((anchor, anchors))
 
 
 @pytest.fixture
@@ -75,3 +78,39 @@ def test_declaring_the_same_cursors_again_makes_no_report_stale(window) -> None:
   assert child_writes(window, marks(1, 2))
   assert not child_writes(window, CLEAR_ALL + marks(1, 2))
   assert not child_writes(window, b"typing")
+
+
+def test_the_flower_stands_where_the_programs_cursor_shape_points(window) -> None:
+  window.on_cursor(CursorCell(3, 5))
+  window.on_tick(1 / 60)
+  assert window.drawing.anchors[-1] == (EDGE, ())
+  # A new shape alone is worth asking where the caret is: it may have moved too.
+  assert child_writes(window, b"\x1b[2 q")
+  window.on_cursor(CursorCell(3, 5))
+  window.on_tick(1 / 60)
+  assert window.drawing.anchors[-1] == (MIDDLE, ())
+  assert not child_writes(window, b"\x1b[2 q")
+
+
+def test_a_new_shape_waits_for_the_caret_that_goes_with_it(window) -> None:
+  child_writes(window, b"\x1b[6 q")
+  window.on_cursor(CursorCell(3, 5))
+  # Leaving insert mode: a block, one cell to the left.
+  assert child_writes(window, b"\x1b[2 q\x1b[4;5H")
+  window.on_tick(1 / 60)
+  assert (window.drawing.frames[-1][0], window.drawing.anchors[-1][0]) == (CursorCell(3, 5), EDGE)
+  window.on_cursor(CursorCell(3, 4))
+  window.on_tick(1 / 60)
+  assert (window.drawing.frames[-1][0], window.drawing.anchors[-1][0]) == (CursorCell(3, 4), MIDDLE)
+
+
+def test_marks_that_follow_the_main_cursor_take_its_shape_and_others_keep_their_own(window) -> None:
+  child_writes(window, b"\x1b[2 q" + marks(1) + b"\x1b[>2;2:3:1 q" + b"\x1b[>1;2:4:1 q")
+  window.on_cursor(CursorCell(1, 0))
+  window.on_tick(1 / 60)
+  assert window.drawing.frames[-1][1] == column(1, 2, 3)
+  assert window.drawing.anchors[-1] == (MIDDLE, (MIDDLE, EDGE, MIDDLE))
+  child_writes(window, b"\x1b[6 q")
+  window.on_cursor(CursorCell(1, 0))
+  window.on_tick(1 / 60)
+  assert window.drawing.anchors[-1] == (EDGE, (EDGE, EDGE, MIDDLE))

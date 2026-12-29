@@ -10,6 +10,7 @@ import sys
 import termios
 import time
 
+from .cursor_shape import CursorShapeTracker
 from .cursor_visibility import NativeCursorPolicy
 from .cwd_follower import CwdFollower
 from .drawing import LocalDrawing, Recipe
@@ -183,6 +184,12 @@ class _Window:
     # the set the caret's cell belongs with; see `on_output`.
     self.cells: tuple[CursorCell, ...] = ()
     self._declared: tuple[CursorCell, ...] = ()
+    # Where in its cell each flower stands, taken at the cursor report too:
+    # an editor leaving insert mode picks a block and steps left at once.
+    self.shape = CursorShapeTracker()
+    self._shape = self.shape.shape
+    self.anchor = self.shape.anchor
+    self.anchors: tuple[float, ...] = ()
     # An application that draws its own caret hides the terminal's first,
     # and the flower is the terminal's. The extra cursors an application
     # declares are not: it asked for those to be drawn, so they keep their
@@ -228,6 +235,7 @@ class _Window:
 
   def _track_cursors(self, event: Event) -> None:
     self.tracker.handle(event)
+    self.shape.handle(event)
     # Behind the very sequence that placed them, so Kitty has no frame to
     # draw its own cursors in. Where nothing can follow, the tick does it.
     if self.tracker.suppression_due and self.output_arbiter.follow(CLEAR_ALL):
@@ -237,6 +245,8 @@ class _Window:
     self.current_cell = cell
     self.tracker.main_cursor = cell
     self.cells = self.tracker.cells
+    self.anchor = self.shape.anchor
+    self.anchors = self.tracker.anchors(self.anchor)
     # A reply still in flight when focus was lost, or when the caret was
     # handed to the child, must not call the withering flower back.
     if self.drawing_caret:
@@ -256,7 +266,8 @@ class _Window:
     The caret is polled and the declaration is not: between a new set and the
     next report, the last known caret can sit on a different cursor's cell.
     So a new set waits for a report that was asked for after it, and until
-    then the flowers stay where the last matching pair put them.
+    then the flowers stay where the last matching pair put them. A new shape
+    waits the same way, for the cell it was picked for.
     """
     reported = self.cwd_follower.feed(data)
     if reported is not None:
@@ -267,13 +278,14 @@ class _Window:
       except OSError:
         pass
     declared, self._declared = self._declared, self.tracker.cells
+    shape, self._shape = self._shape, self.shape.shape
     resets = self.screen_resets.feed(data)
     if not resets:
-      return self._declared != declared
+      return self._declared != declared or self._shape != shape
     for sequence in resets:
       self.drawing.screen_reset(sequence)
     self.current_cell = self.previous = None
-    self.cells = ()
+    self.cells = self.anchors = ()
     return True
 
   def on_visibility(self, visible: bool) -> None:
@@ -322,6 +334,8 @@ class _Window:
       self._window_size() if cell is not None else None,
       self.drawing_caret,
       self.cells if self.drawing_caret else (),
+      self.anchor,
+      self.anchors if self.drawing_caret else (),
     )
     self.output.flush()
 

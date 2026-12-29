@@ -86,6 +86,21 @@ def test_too_many_cursors_get_copies_of_the_one_flower() -> None:
   assert len({visual.identifier for visual in visuals}) == 41
 
 
+def test_each_flower_and_each_copy_stands_where_its_own_cursor_points() -> None:
+  anchors = (0.5, 0.0, 0.5)
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=8)
+  for _ in range(4):
+    flowers.update(cells(3), 1 / 60, anchors=anchors)
+  assert [v.cell_anchor for v in sorted(flowers.visuals((), None), key=lambda v: v.cell.row)] == list(anchors)
+
+  copied = MultiCursorFlowers(MANIFEST, independent_limit=2)
+  copied.update(cells(3), 1 / 60, anchors=anchors)
+  assert copied.degraded
+  primary = FlowerVisual(identifier=7, cell=CursorCell(9, 9), pose=None, asset=None)
+  copies = [v for v in copied.visuals((primary,), 7) if v.appearance is not None]
+  assert [v.cell_anchor for v in copies] == list(anchors)
+
+
 def test_copies_stop_once_the_cursors_fit_again() -> None:
   flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
   flowers.update(cells(40), 1 / 60)

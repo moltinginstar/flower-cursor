@@ -24,3 +24,5 @@ class FlowerVisual:
   # Set when several visuals are known to composite to the same frame, so the
   # renderer can draw one and place it many times.
   appearance: object | None = None
+  # How far across its cell the flower is rooted, in cell widths.
+  cell_anchor: float = 0.0

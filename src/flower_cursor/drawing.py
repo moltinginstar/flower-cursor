@@ -37,10 +37,14 @@ class Drawing(Protocol):
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
+    anchor: float = 0.0,
+    anchors: tuple[float, ...] = (),
   ) -> None:
     """Draw a frame: the caret at *cell*, and the cursors the child declared.
 
     *cells* may include the caret's own, which has its flower already.
+    *anchor* is where in its cell the caret's flower stands, and *anchors*
+    the same for each of *cells*; see `cursor_shape`.
     """
     ...
 
@@ -166,16 +170,19 @@ class LocalDrawing:
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
+    anchor: float = 0.0,
+    anchors: tuple[float, ...] = (),
   ) -> None:
     self.renderer.flush_pending()
     if cell is None or window_size is None:
       return
     viewport = ViewportGeometry.measured(*window_size)
     self.runtime.set_geometry(viewport, self.renderer.layout)
+    self.runtime.cell_anchor = anchor
     self.runtime.update(duration)
     visuals = self.runtime.visuals()
     if drawing:
-      self.flowers.update(cells, duration, caret=cell)
+      self.flowers.update(cells, duration, caret=cell, anchors=anchors)
     else:
       # Nothing is paired to a cursor any more, so the flowers left
       # behind only have to finish leaving.

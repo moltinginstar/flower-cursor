@@ -119,6 +119,7 @@ class MultiCursorFlowers:
     self._retiring: list[_Grown] = []
     self._next_slot = _FIRST_SLOT
     self._caret: CursorCell | None = None
+    self._anchors: dict[CursorCell, float] = {}
     self._identifiers: dict[tuple[int, int], int] = {}
     self._released: list[int] = []
     self._next_identifier = 1
@@ -166,8 +167,18 @@ class MultiCursorFlowers:
       grown.runtime.update(duration)
     self._retiring = [grown for grown in self._retiring if grown.runtime.animating]
 
-  def update(self, cells: tuple[CursorCell, ...], duration: float, caret: CursorCell | None = None) -> None:
-    """Serve *cells*, in screen order, leaving *caret*'s own to the primary."""
+  def update(
+    self,
+    cells: tuple[CursorCell, ...],
+    duration: float,
+    caret: CursorCell | None = None,
+    anchors: tuple[float, ...] = (),
+  ) -> None:
+    """Serve *cells*, in screen order, leaving *caret*'s own to the primary.
+
+    *anchors* says where in its cell each of them stands, in the same order.
+    """
+    self._anchors = dict(zip(cells, anchors, strict=False))
     self._advance_retiring(duration)
     if cells != self._cells:
       self._follow(cells)
@@ -190,6 +201,7 @@ class MultiCursorFlowers:
         builds -= 1
         grown = self._grown[index] = self._grow()
       grown.runtime.move_to(cell)
+      grown.runtime.cell_anchor = self._anchors.get(cell, 0.0)
       grown.runtime.update(duration)
 
   def _grow(self) -> _Grown:
@@ -225,7 +237,13 @@ class MultiCursorFlowers:
           visuals.append(
             self._renumber(
               _COPIES,
-              replace(source, identifier=index, cell=cell, appearance=stamp),
+              replace(
+                source,
+                identifier=index,
+                cell=cell,
+                appearance=stamp,
+                cell_anchor=self._anchors.get(cell, 0.0),
+              ),
               live,
             )
           )

@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![CI](https://github.com/moltinginstar/flower-cursor/actions/workflows/ci.yml/badge.svg)](https://github.com/moltinginstar/flower-cursor/actions/workflows/ci.yml)
 
-Flower Cursor turns Kitty's cursor into a little flower. It blooms wherever your cursor stops and wilts when it moves on. Sit still long enough and it might get a visitor.
+Flower Cursor turns Kitty's cursor into a little flower. It blooms wherever your cursor stops and wilts when it moves on. When an app asks for a block cursor (e.g., Neovim in normal mode), it stands on the character instead of in front of it. Sit still long enough and it might get a visitor.
 
 <https://github.com/user-attachments/assets/9c1e23bb-1dce-4c83-aff6-88821901b604>
 

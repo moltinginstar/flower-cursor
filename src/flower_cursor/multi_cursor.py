@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import re
 
+from .cursor_shape import cell_anchor
 from .lifecycle import CursorCell
 from .vt_framer import AltScreenChange, Event, MultipleCursors, ScreenErased
 
@@ -35,8 +36,9 @@ CLEAR_ALL = b"\x1b[>0;4 q"
 _COORD_MAIN_CURSOR = 0
 _COORD_POINTS = 2
 _COORD_REGIONS = 4
-# Shapes that place a cursor. 29 means "whatever the terminal's default is".
-_PLACING_SHAPES = frozenset({0, 1, 2, 3, 29})
+# Shapes that place a cursor. 29 means "the same shape as the main cursor".
+_FOLLOW_MAIN = 29
+_PLACING_SHAPES = frozenset({0, 1, 2, 3, _FOLLOW_MAIN})
 _REMOVE = 0
 _COLOR_SHAPES = frozenset({30, 40})
 _STATE_QUERY_SHAPE = 100
@@ -82,6 +84,11 @@ class MultiCursorTracker:
   @property
   def cells(self) -> tuple[CursorCell, ...]:
     return tuple(sorted(self._shapes, key=lambda cell: (cell.row, cell.column)))
+
+  def anchors(self, main: float) -> tuple[float, ...]:
+    """Where in its cell each of `cells` stands, given where the caret does."""
+    shapes = (self._shapes[cell] for cell in self.cells)
+    return tuple(main if shape == _FOLLOW_MAIN else cell_anchor(shape) for shape in shapes)
 
   def __len__(self) -> int:
     return len(self._shapes)

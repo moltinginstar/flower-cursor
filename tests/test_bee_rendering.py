@@ -185,6 +185,12 @@ def test_real_rest_tracks_rendered_head_with_top_crop_left_crop_and_custom_layou
     contact = tuple(h + offset for h, offset in zip(head, runtime.bee.landing_offset))
     assert feet == pytest.approx(contact, abs=0.5)
     assert runtime.bee.size == expected_size
+  # A program picking a block moves the bloom under a resting bee, which follows.
+  runtime.cell_anchor = 0.5
+  advance(runtime, 1)
+  assert runtime.bee.head[0] == pytest.approx(head[0] + 0.5 * 16, abs=4)
+  foot = runtime.bee.x + (anchor[0] - 0.5) * expected_size[0]
+  assert foot == pytest.approx(runtime.bee.head[0] + runtime.bee.landing_offset[0], abs=0.5)
 
 
 def test_full_visit_crosses_viewport_at_constant_size_and_renderer_reclaims_id(scene):

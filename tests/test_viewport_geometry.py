@@ -52,6 +52,9 @@ def test_shared_flower_transform_preserves_original_renderer_formula(cell, cell_
   assert layout.point(cell, cell_size, (0.31, 0.27)) == pytest.approx((left + 0.31 * width, top + 0.27 * height))
   root = layout.point(cell, cell_size, layout.root_anchor)
   assert abs(root[0] - cell.column * cw) <= 0.5
+  middle = layout.point(cell, cell_size, layout.root_anchor, 0.5)
+  assert abs(middle[0] - (cell.column + 0.5) * cw) <= 0.5
+  assert middle[1] == root[1]
 
 
 def test_top_row_keeps_root_registration_and_leaves_the_overflow_above_the_viewport():

@@ -89,6 +89,11 @@ class LayeredRuntime:
     self.active: SheddingFlower | None = None
     # Each flower's species, by identifier: it keeps what it budded as.
     self._species: dict[int, Species] = {}
+    # Where in its cell the active flower stands; see `cursor_shape`. A
+    # flower left behind keeps the footing it had, so that a program picking
+    # another shape as it moves does not nudge the one withering.
+    self.cell_anchor = 0.0
+    self._anchors: dict[int, float] = {}
     self._next_identifier = 1
     self.bee = (IdleBee if bee else NoBee)(bee_rng, interval=bee_interval)
     self._bee_identifier = 0
@@ -140,6 +145,7 @@ class LayeredRuntime:
   def reset(self) -> None:
     self.flowers.clear()
     self._species.clear()
+    self._anchors.clear()
     self.active = None
     self.bee.reset()
     self._bee_flower = None
@@ -173,6 +179,8 @@ class LayeredRuntime:
 
   def update(self, duration: float) -> None:
     require_duration(duration)
+    if self.active is not None:
+      self._anchors[self.active.flower.identifier] = self.cell_anchor
     for flower in self.flowers:
       flower.update(duration * DEFAULT_ANIMATION_SPEED, wall_duration=duration)
     self.flowers[:] = [f for f in self.flowers if not f.finished]
@@ -182,6 +190,7 @@ class LayeredRuntime:
     if self._bee_flower is not None:
       keep.add(self._bee_flower.flower.identifier)
     self._species = {k: v for k, v in self._species.items() if k in keep}
+    self._anchors = {k: v for k, v in self._anchors.items() if k in keep}
     generation = self.bee.generation
     head = None
     if self.active is not None and self._viewport is not None:
@@ -191,7 +200,7 @@ class LayeredRuntime:
         sum(species.heads[a.name][0] * w for a, w in samples),
         sum(species.heads[a.name][1] * w for a, w in samples),
       )
-      head = self._layout.point(self.active.flower.cell, self._viewport.cell_size, local_head)
+      head = self._layout.point(self.active.flower.cell, self._viewport.cell_size, local_head, self.cell_anchor)
     self.bee.update(duration, head)
     if self.bee.generation != generation:
       self._bee_identifier = self._next_identifier
@@ -212,6 +221,7 @@ class LayeredRuntime:
           flower.pose,
           samples[0][0],
           samples,
+          cell_anchor=self._anchors.get(flower.flower.identifier, self.cell_anchor),
           flower=flower,
           species=species,
         )

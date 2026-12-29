@@ -45,17 +45,20 @@ class FlowerLayout:
       (self.rows * ch - min(2, ch - 1)) * self.canvas_scale,
     )
 
-  def origin(self, cell: CursorCell, cell_size: tuple[int, int]) -> tuple[int, int]:
+  def origin(self, cell: CursorCell, cell_size: tuple[int, int], cell_anchor: float = 0.0) -> tuple[int, int]:
+    """The image's top-left corner, with the root *cell_anchor* cell widths into *cell*."""
     cw, ch = cell_size
     width, _ = self.size(cell_size)
-    offset = round(self.anchor_columns * cw - self.root_anchor[0] * width)
+    offset = round((self.anchor_columns + cell_anchor) * cw - self.root_anchor[0] * width)
     return (
       (cell.column - self.anchor_columns) * cw + offset,
       (cell.row - self.anchor_rows) * ch + min(2, ch - 1),
     )
 
-  def point(self, cell: CursorCell, cell_size: tuple[int, int], point: tuple[float, float]) -> tuple[float, float]:
-    x, y = self.origin(cell, cell_size)
+  def point(
+    self, cell: CursorCell, cell_size: tuple[int, int], point: tuple[float, float], cell_anchor: float = 0.0
+  ) -> tuple[float, float]:
+    x, y = self.origin(cell, cell_size, cell_anchor)
     width, height = self.size(cell_size)
     return x + point[0] * width, y + point[1] * height
 

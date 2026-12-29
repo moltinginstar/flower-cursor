@@ -181,6 +181,9 @@ def test_the_renderer_draws_what_this_process_would_have(renderer):
     target.move_to(CursorCell(5, 10))
     for _ in range(10):
       target.tick(1 / 60, CursorCell(5, 10), SIZE, True, ())
+    # The program picks a block, and declares a cursor of each shape.
+    for _ in range(10):
+      target.tick(1 / 60, CursorCell(5, 10), SIZE, True, (CursorCell(7, 1), CursorCell(8, 1)), 0.5, (0.5, 0.0))
     target.wither()
     for _ in range(10):
       target.tick(1 / 60, CursorCell(5, 10), SIZE, False, ())

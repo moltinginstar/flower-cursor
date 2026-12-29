@@ -2,6 +2,7 @@ import pytest
 
 from flower_cursor.vt_framer import (
   AltScreenChange,
+  CursorStyle,
   CursorVisibility,
   DeviceStatusQuery,
   FocusReporting,
@@ -96,8 +97,8 @@ def test_unfinished_transfer_can_be_abandoned_without_writing() -> None:
 
 
 def test_alternate_screen_switches_are_reported() -> None:
-  assert _events(b"\x1b[?1049h") == [AltScreenChange(active=True)]
-  assert _events(b"\x1b[?1049l") == [AltScreenChange(active=False)]
+  assert _events(b"\x1b[?1049h") == [AltScreenChange(active=True, saves_cursor=True)]
+  assert _events(b"\x1b[?1049l") == [AltScreenChange(active=False, saves_cursor=True)]
   assert _events(b"\x1b[?47h") == [AltScreenChange(active=True)]
   assert _events(b"\x1b[?7h") == []
 
@@ -111,7 +112,15 @@ def test_multiple_cursors_sequences_are_reported() -> None:
   assert _events(b"\x1b[>29;2:4:5 q") == [MultipleCursors(parameters=b"29;2:4:5")]
   assert _events(b"\x1b[>0;4 q") == [MultipleCursors(parameters=b"0;4")]
   # A cursor-shape request (DECSCUSR) uses the same final byte without the marker.
-  assert _events(b"\x1b[2 q") == []
+  assert _events(b"\x1b[2 q") == [CursorStyle(2)]
+
+
+def test_cursor_shape_requests_are_reported() -> None:
+  assert _events(b"\x1b[6 q") == [CursorStyle(6)]
+  assert _events(b"\x1b[0 q") == [CursorStyle(0)]
+  assert _events(b"\x1b[ q") == [CursorStyle(0)]
+  # Without the space this is DECLL, the keyboard's lights.
+  assert _events(b"\x1b[2q") == []
 
 
 def test_cancel_aborts_a_sequence_in_progress() -> None:
@@ -148,7 +157,7 @@ def test_screen_erasures_that_drop_extra_cursors_are_reported() -> None:
   assert _events(b"\x1b[2J") == [ScreenErased()]
   assert _events(b"\x1b[3J") == [ScreenErased()]
   assert _events(b"\x1b[22J") == [ScreenErased()]
-  assert _events(b"\x1bc") == [ScreenErased(), CursorVisibility(visible=True)]
+  assert _events(b"\x1bc") == [ScreenErased(), CursorVisibility(visible=True), CursorStyle(0)]
   # A line-scoped erase leaves the extra cursors alone.
   assert _events(b"\x1b[0J") == []
   assert _events(b"\x1b[J") == []
@@ -162,6 +171,7 @@ def test_screen_erasures_that_drop_extra_cursors_are_reported() -> None:
   assert _events(b"\x1b[!p") == [
     ScreenErased(),
     CursorVisibility(visible=True),
+    CursorStyle(0),
   ]
 
 
@@ -170,7 +180,7 @@ def test_cursor_visibility_requests_are_reported() -> None:
   assert _events(b"\x1b[?25h") == [CursorVisibility(visible=True)]
   # Nothing else in the sequence hides it: a mode list says all of what it says.
   assert _events(b"\x1b[?1049;25l") == [
-    AltScreenChange(active=False),
+    AltScreenChange(active=False, saves_cursor=True),
     CursorVisibility(visible=False),
   ]
   assert _events(b"\x1b[?12;25h") == [CursorVisibility(visible=True)]
@@ -186,4 +196,5 @@ def test_cursor_visibility_requests_are_reported() -> None:
     CursorVisibility(visible=False),
     ScreenErased(),
     CursorVisibility(visible=True),
+    CursorStyle(0),
   ]

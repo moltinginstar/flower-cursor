@@ -179,7 +179,7 @@ class FlowerRenderer:
           if visual.appearance is not None:
             drawn[visual.appearance] = memo
         frame, pixels = memo
-        left, top = self.layout.origin(visual.cell, self._cell_size)
+        left, top = self.layout.origin(visual.cell, self._cell_size, visual.cell_anchor)
         # Kitty places from a cell, so whatever lies past the top or left
         # edge is cut off here rather than moving the flower to fit.
         clipped = left < 0 or top < 0

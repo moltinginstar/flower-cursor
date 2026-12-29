@@ -221,6 +221,8 @@ class RemoteDrawing:
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
+    anchor: float = 0.0,
+    anchors: tuple[float, ...] = (),
   ) -> None:
     if self.local is None:
       reply = self._ask(
@@ -231,13 +233,15 @@ class RemoteDrawing:
           "vp": None if window_size is None else list(window_size),
           "drawing": drawing,
           "cells": [[c.row, c.column] for c in cells],
+          "anchor": anchor,
+          "anchors": list(anchors),
         }
       )
       if reply is not None:
         self._wants = bool(reply.get("wants"))
         return
     if self.local is not None:
-      self.local.tick(duration, cell, window_size, drawing, cells)
+      self.local.tick(duration, cell, window_size, drawing, cells, anchor, anchors)
 
   def wants_tick(self) -> bool:
     if self.local is not None:
@@ -317,6 +321,8 @@ class _Inert:
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
+    anchor: float = 0.0,
+    anchors: tuple[float, ...] = (),
   ) -> None:
     pass
 

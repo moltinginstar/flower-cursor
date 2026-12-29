@@ -42,9 +42,14 @@ class _State(Enum):
 
 @dataclass(frozen=True, slots=True)
 class AltScreenChange:
-  """The child switched between the main and alternate screens."""
+  """The child switched between the main and alternate screens.
+
+  Mode 1049 also saves the cursor on the way in and restores it on the way
+  out, its shape included; 47 and 1047 do not.
+  """
 
   active: bool
+  saves_cursor: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +64,13 @@ class CursorVisibility:
   """The child turned the text cursor (DECTCEM, mode 25) on or off."""
 
   visible: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CursorStyle:
+  """The child picked the text cursor's shape (DECSCUSR), or a reset unset it."""
+
+  style: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,9 +97,12 @@ class MultipleCursors:
   parameters: bytes
 
 
-Event = AltScreenChange | CursorVisibility | DeviceStatusQuery | FocusReporting | MultipleCursors | ScreenErased
+Event = (
+  AltScreenChange | CursorStyle | CursorVisibility | DeviceStatusQuery | FocusReporting | MultipleCursors | ScreenErased
+)
 
 _ALT_SCREEN_MODES = {47, 1047, 1049}
+_CURSOR_SAVING_ALT_SCREEN_MODE = 1049
 _CURSOR_VISIBILITY_MODE = 25
 _FOCUS_REPORTING_MODE = 1004
 # ED parameters that clear a screen region large enough for Kitty to drop the
@@ -216,8 +231,9 @@ class VTFramer:
       self._enter_ground()
       if byte == 0x63:  # c: RIS
         # A reset restores every mode's default, and DECTCEM's default
-        # is a visible caret.
+        # is a visible caret. The caret's shape goes back to the default too.
         self._extra_events.append(CursorVisibility(visible=True))
+        self._extra_events.append(CursorStyle(0))
         return ScreenErased()
     return None
 
@@ -324,7 +340,7 @@ class VTFramer:
       # `?1004;1049l` would otherwise cost us.
       for value in values:
         if value in _ALT_SCREEN_MODES:
-          return AltScreenChange(active=final == 0x68)
+          return AltScreenChange(active=final == 0x68, saves_cursor=value == _CURSOR_SAVING_ALT_SCREEN_MODE)
       if _FOCUS_REPORTING_MODE in values:
         return FocusReporting(enabled=final == 0x68)
       return None
@@ -335,6 +351,9 @@ class VTFramer:
       return None
     if final == 0x71 and private == 0x3E and intermediates == b" ":  # > ... SP q
       return MultipleCursors(parameters=parameters)
+    if final == 0x71 and not private and intermediates == b" ":  # Ps SP q: DECSCUSR
+      values = _numeric_parameters(parameters)
+      return CursorStyle(values[0] if values else 0)
     # DECSED (`?`-marked) runs the same erase as ED in screen.c, so the
     # private marker is deliberately not checked here.
     if final == 0x4A and private in (0, 0x3F) and not intermediates:  # J
@@ -344,8 +363,10 @@ class VTFramer:
     if final == 0x70 and not private and intermediates == b"!":  # ! p: DECSTR
       # A soft reset drops the extra cursors exactly as RIS does; it
       # leaves the screen alone, so it is not reported as a full reset.
-      # DECTCEM is one of the modes it puts back, so the caret returns.
+      # DECTCEM is one of the modes it puts back, so the caret returns,
+      # in the default shape.
       self._extra_events.append(CursorVisibility(visible=True))
+      self._extra_events.append(CursorStyle(0))
       return ScreenErased()
     return None
 

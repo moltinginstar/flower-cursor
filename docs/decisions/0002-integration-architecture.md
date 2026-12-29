@@ -72,6 +72,20 @@ The `shell` setting reaches only shells Kitty launches in new windows. Already-o
 windows running a command directly (`kitty nvim`, `kitten @ launch htop`), tmux panes and shells
 across ssh get no flower. With no fork and no drawing surface, no architecture reaches them.
 
+## Cursor shape
+
+Programs pick the terminal cursor's shape with DECSCUSR (`CSI Ps SP q`), and the flower follows it: a
+beam roots it on the cell's left edge, and a block or an underline roots it in the middle, on the
+character. A program that never picks a shape gets the left edge, whatever Kitty's own `cursor_shape`
+is. The sequence is forwarded unchanged, and Kitty's rules for dropping a shape are mirrored: both
+resets unset it, and so does entering the alternate screen, which mode 1049 undoes on the way out.
+Shapes saved and restored with DECSC and DECRC alone are not tracked.
+
+A new shape is only drawn once a caret position requested after it has arrived, because an editor
+leaving insert mode picks a block and steps left at the same time. The flower then shifts across its
+cell without regrowing, and one already withering stays where it stood. Extra cursors each use the
+shape they were declared with.
+
 ## Multiple cursors
 
 Kitty has supported the [multiple cursors protocol](https://sw.kovidgoyal.net/kitty/multiple-cursors-protocol/)

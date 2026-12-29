@@ -138,6 +138,8 @@ def serve_window(connection: socket.socket, shared: _Shared) -> None:
           None if size is None else (int(size[0]), int(size[1]), int(size[2]), int(size[3])),
           bool(message.get("drawing")),
           tuple(CursorCell(int(c[0]), int(c[1])) for c in message.get("cells", ())),
+          float(message.get("anchor", 0.0)),
+          tuple(float(anchor) for anchor in message.get("anchors", ())),
         )
       elif kind == "close":
         drawing.close()

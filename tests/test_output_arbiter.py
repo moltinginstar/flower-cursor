@@ -194,7 +194,7 @@ def test_stream_events_reach_the_runtime() -> None:
   arbiter.feed_child(b"\x1b[?1049h\x1b[6n")
 
   assert events == [
-    AltScreenChange(active=True),
+    AltScreenChange(active=True, saves_cursor=True),
     DeviceStatusQuery(parameter=6, private=False),
   ]
 
