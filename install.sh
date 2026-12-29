@@ -4,7 +4,6 @@ set -eu
 
 REPO="https://github.com/moltinginstar/flower-cursor"
 DIR="${FLOWER_CURSOR_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flower-cursor}"
-KITTY_CONFIG="${KITTY_CONFIG_DIRECTORY:-${XDG_CONFIG_HOME:-$HOME/.config}/kitty}/kitty.conf"
 BEGIN="# >>> flower-cursor >>>"
 END="# <<< flower-cursor <<<"
 
@@ -71,13 +70,62 @@ done
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# The kitty.conf Kitty itself will read, looked up in Kitty's own order
+# (`get_config_dir` in its launcher): creating a second one in an earlier place
+# would hide the user's whole config behind it.
+kitty_config() {
+  if [ -n "${KITTY_CONFIG_DIRECTORY-}" ]; then
+    echo "$KITTY_CONFIG_DIRECTORY/kitty.conf"
+    return 0
+  fi
+  preferences=""
+  [ "$(uname)" = Darwin ] && preferences="$HOME/Library/Preferences"
+  saved_ifs="$IFS"
+  IFS=:
+  set -f
+  for base in "${XDG_CONFIG_HOME-}" "$HOME/.config" "$preferences" ${XDG_CONFIG_DIRS-}; do
+    if [ -n "$base" ] && [ -e "$base/kitty/kitty.conf" ] && [ -w "$base/kitty" ]; then
+      echo "$base/kitty/kitty.conf"
+      return 0
+    fi
+  done
+  set +f
+  IFS="$saved_ifs"
+  echo "${XDG_CONFIG_HOME:-$HOME/.config}/kitty/kitty.conf"
+}
+KITTY_CONFIG="$(kitty_config)"
+
 # Everything here is a line of text; the only thing that ever writes it out is
 # `apply`, so --dry-run has one place to stop rather than a flag in every step.
 block() {
   echo "$BEGIN"
-  echo "shell $DIR/kitty/flower-cursor-shell"
+  echo "shell $(quoted "$DIR/kitty/flower-cursor-shell")"
+  kept_settings
   [ -n "$species" ] && echo "env FLOWER_CURSOR_SPECIES=$species"
   echo "$END"
+}
+
+# Kitty splits the `shell` line the way a shell would, so a path with a space
+# in it has to be quoted. An ordinary path stays as it is.
+quoted() {
+  case "$1" in
+  *[!A-Za-z0-9_./+:@%,=-]*) printf "'%s'\n" "$(printf '%s' "$1" | sed "s/'/'\"'\"'/g")" ;;
+  *) printf '%s\n' "$1" ;;
+  esac
+}
+
+# What the block already in the config sets, apart from the `shell` line, so
+# that running --configure again changes only what it was asked to change.
+kept_settings() {
+  [ -f "$KITTY_CONFIG" ] || return 0
+  awk -v b="$BEGIN" -v e="$END" -v species="$species" '
+        $0 == b { inside = 1; held = ""; next }
+        $0 == e { if (inside) kept = kept held; inside = 0; next }
+        !inside || /^shell[[:space:]]/ { next }
+        species != "" && /^env[[:space:]]+FLOWER_CURSOR_SPECIES=/ { next }
+        { held = held $0 "\n" }
+        END { printf "%s", kept }
+    ' "$KITTY_CONFIG"
 }
 
 # Drop the flower-cursor block and keep every other line. A block is only a block once
@@ -105,6 +153,20 @@ without_block() {
     ' "$KITTY_CONFIG"
 }
 
+# The file a chain of symbolic links ends at. A dotfiles repository often has
+# the real kitty.conf, and replacing the link would cut the two apart.
+link_target() {
+  path="$1"
+  while [ -L "$path" ]; do
+    link="$(readlink "$path")"
+    case "$link" in
+    /*) path="$link" ;;
+    *) path="$(dirname "$path")/$link" ;;
+    esac
+  done
+  printf '%s\n' "$path"
+}
+
 apply() {
   if [ "$dry_run" -eq 1 ]; then
     echo "Would write to $KITTY_CONFIG:"
@@ -112,7 +174,14 @@ apply() {
     cat
     return 0
   fi
-  mkdir -p "$(dirname "$KITTY_CONFIG")"
+  target="$(link_target "$KITTY_CONFIG")"
+  mkdir -p "$(dirname "$KITTY_CONFIG")" "$(dirname "$target")" 2>/dev/null || true
+  if [ ! -w "$(dirname "$target")" ] || { [ -e "$target" ] && [ ! -w "$target" ]; }; then
+    echo "install.sh: $target can't be written, so nothing was changed." >&2
+    echo "  If another tool manages it, make the change there; without --configure this" >&2
+    echo "  script prints the lines to add." >&2
+    exit 1
+  fi
   if [ -f "$KITTY_CONFIG" ]; then
     # Two runs in the same second must not leave one backup: the first one
     # is the config as the user wrote it, and that is the one worth having.
@@ -125,8 +194,10 @@ apply() {
     cp "$KITTY_CONFIG" "$backup"
     echo "Backed up your old config to $backup."
   fi
-  cat >"$KITTY_CONFIG.flower-cursor.tmp"
-  mv "$KITTY_CONFIG.flower-cursor.tmp" "$KITTY_CONFIG"
+  # Copied first so the new file has the old one's permissions.
+  [ ! -f "$target" ] || cp -p "$target" "$target.flower-cursor.tmp"
+  cat >"$target.flower-cursor.tmp"
+  mv "$target.flower-cursor.tmp" "$target"
 }
 
 restart_notice() {

@@ -1,5 +1,6 @@
 """The Kitty launcher starts the installed runtime and otherwise still leaves a usable terminal."""
 
+import shlex
 import shutil
 import subprocess
 import sys
@@ -178,3 +179,100 @@ def test_the_installer_leaves_kitty_alone_when_the_runtime_fails(checkout: Path,
   )
   assert result.returncode != 0
   assert not (tmp_path / "kitty-config" / "kitty.conf").exists()
+
+
+def _configure(checkout: Path, tmp_path: Path, *args: str, **variables: str) -> subprocess.CompletedProcess[str]:
+  """Run the installer's config step in a home of its own."""
+  env = _environment(tmp_path) | variables
+  _script(tmp_path / "bin" / "uv", "exit 0\n")
+  return subprocess.run(
+    ["sh", str(checkout / "install.sh"), *args], env=env, capture_output=True, text=True, timeout=20, check=False
+  )
+
+
+def _config(path: Path, text: str = "font_size 13\n") -> Path:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  path.write_text(text)
+  return path
+
+
+def test_a_linked_config_is_changed_where_it_really_is(checkout: Path, tmp_path: Path) -> None:
+  real = _config(tmp_path / "dotfiles" / "kitty.conf")
+  real.chmod(0o600)
+  link = tmp_path / ".config" / "kitty" / "kitty.conf"
+  link.parent.mkdir(parents=True)
+  link.symlink_to("../../dotfiles/kitty.conf")
+
+  assert _configure(checkout, tmp_path, "--configure").returncode == 0
+  assert link.is_symlink()
+  assert "flower-cursor-shell" in real.read_text()
+  assert real.stat().st_mode & 0o777 == 0o600
+  assert _configure(checkout, tmp_path, "--uninstall").returncode == 0
+  assert link.is_symlink()
+  assert real.read_text() == "font_size 13\n"
+
+
+def test_a_config_that_cannot_be_written_is_left_alone(checkout: Path, tmp_path: Path) -> None:
+  real = _config(tmp_path / "store" / "kitty.conf")
+  link = tmp_path / ".config" / "kitty" / "kitty.conf"
+  link.parent.mkdir(parents=True)
+  link.symlink_to(real)
+  real.chmod(0o444)
+  real.parent.chmod(0o555)
+  try:
+    result = _configure(checkout, tmp_path, "--configure")
+  finally:
+    real.parent.chmod(0o755)
+  assert result.returncode != 0
+  assert "can't be written" in result.stderr
+  assert "Wrote" not in result.stdout
+  assert link.is_symlink()
+  assert real.read_text() == "font_size 13\n"
+
+
+def test_the_config_kitty_already_reads_is_the_one_changed(checkout: Path, tmp_path: Path) -> None:
+  # Kitty skips a directory with no kitty.conf in it, even one that comes first.
+  existing = _config(tmp_path / "system" / "kitty" / "kitty.conf")
+  xdg = tmp_path / "xdg"
+  (xdg / "kitty").mkdir(parents=True)
+  variables = {"XDG_CONFIG_HOME": str(xdg), "XDG_CONFIG_DIRS": f"{tmp_path}/nowhere:{tmp_path}/system"}
+  assert _configure(checkout, tmp_path, "--configure", **variables).returncode == 0
+  assert "flower-cursor-shell" in existing.read_text()
+  assert not (xdg / "kitty" / "kitty.conf").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Kitty looks in ~/Library/Preferences only on macOS")
+def test_a_config_in_library_preferences_is_not_hidden(checkout: Path, tmp_path: Path) -> None:
+  existing = _config(tmp_path / "Library" / "Preferences" / "kitty" / "kitty.conf")
+  assert _configure(checkout, tmp_path, "--configure").returncode == 0
+  assert "flower-cursor-shell" in existing.read_text()
+  assert not (tmp_path / ".config" / "kitty" / "kitty.conf").exists()
+
+
+def test_a_first_config_goes_where_kitty_will_look(checkout: Path, tmp_path: Path) -> None:
+  assert _configure(checkout, tmp_path, "--configure").returncode == 0
+  assert "flower-cursor-shell" in (tmp_path / ".config" / "kitty" / "kitty.conf").read_text()
+
+
+@pytest.mark.parametrize("name", ["with a space", "it's here"])
+def test_a_path_the_shell_option_would_split_is_quoted(checkout: Path, tmp_path: Path, name: str) -> None:
+  moved = tmp_path / name
+  checkout.rename(moved)
+  assert _configure(moved, tmp_path, "--configure").returncode == 0
+  config = (tmp_path / ".config" / "kitty" / "kitty.conf").read_text()
+  [line] = [line for line in config.splitlines() if line.startswith("shell ")]
+  assert shlex.split(line) == ["shell", f"{moved}/kitty/flower-cursor-shell"]
+
+
+def test_configuring_again_keeps_the_settings_it_was_not_given(checkout: Path, tmp_path: Path) -> None:
+  config = tmp_path / ".config" / "kitty" / "kitty.conf"
+  assert _configure(checkout, tmp_path, "--configure", "--species", "poppy").returncode == 0
+  text = config.read_text().replace("env FLOWER", "env FLOWER_CURSOR_BUZZ=1\nenv FLOWER")
+  config.write_text(text)
+  assert _configure(checkout, tmp_path, "--configure").returncode == 0
+  assert config.read_text() == text
+  assert _configure(checkout, tmp_path, "--configure", "--species", "dahlia").returncode == 0
+  assert "poppy" not in config.read_text()
+  assert "env FLOWER_CURSOR_SPECIES=dahlia" in config.read_text()
+  assert "env FLOWER_CURSOR_BUZZ=1" in config.read_text()
+  assert config.read_text().count("shell ") == 1

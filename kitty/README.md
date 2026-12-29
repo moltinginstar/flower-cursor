@@ -22,7 +22,7 @@ Kitty starts each new window, tab, and OS window by running the program named by
 shell /absolute/path/to/flower-cursor/kitty/flower-cursor-shell
 ```
 
-Run `uv sync` in the checkout first, then reload the config or restart Kitty. Windows that are already open keep the shell they started with.
+Run `sh install.sh` in the checkout first: the launcher uses the Python environment it sets up in `.runtime`, not the development one that `uv sync` makes. `sh install.sh --configure` also writes the line for you, quoted if the path needs it. Then reload the config or restart Kitty. Windows that are already open keep the shell they started with.
 
 The launcher rebuilds the startup Kitty would otherwise have done itself, so nothing about the shell session changes:
 
