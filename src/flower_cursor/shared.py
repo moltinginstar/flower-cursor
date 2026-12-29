@@ -196,11 +196,11 @@ class RemoteDrawing:
     for message in hello.get("say", ()):
       report(str(message))
 
-  def move_to(self, cell: CursorCell) -> None:
+  def move_to(self, cell: CursorCell, anchor: float = 0.0) -> None:
     if self.local is not None:
-      self.local.move_to(cell)
+      self.local.move_to(cell, anchor)
     else:
-      self._events.append(["move", cell.row, cell.column])
+      self._events.append(["move", cell.row, cell.column, anchor])
 
   def screen_reset(self, sequence: bytes) -> None:
     if self.local is not None:
@@ -221,7 +221,6 @@ class RemoteDrawing:
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
-    anchor: float = 0.0,
     anchors: tuple[float, ...] = (),
   ) -> None:
     if self.local is None:
@@ -233,7 +232,6 @@ class RemoteDrawing:
           "vp": None if window_size is None else list(window_size),
           "drawing": drawing,
           "cells": [[c.row, c.column] for c in cells],
-          "anchor": anchor,
           "anchors": list(anchors),
         }
       )
@@ -241,7 +239,7 @@ class RemoteDrawing:
         self._wants = bool(reply.get("wants"))
         return
     if self.local is not None:
-      self.local.tick(duration, cell, window_size, drawing, cells, anchor, anchors)
+      self.local.tick(duration, cell, window_size, drawing, cells, anchors)
 
   def wants_tick(self) -> bool:
     if self.local is not None:
@@ -295,7 +293,7 @@ class RemoteDrawing:
       return
     for event in events:
       if event[0] == "move":
-        self.local.move_to(CursorCell(event[1], event[2]))
+        self.local.move_to(CursorCell(event[1], event[2]), event[3])
       elif event[0] == "screen":
         self.local.screen_reset(event[1].encode("latin-1"))
       elif event[0] == "wither":
@@ -305,7 +303,7 @@ class RemoteDrawing:
 class _Inert:
   """A drawing that draws nothing: what is left when nothing else could be built."""
 
-  def move_to(self, cell: CursorCell) -> None:
+  def move_to(self, cell: CursorCell, anchor: float = 0.0) -> None:
     pass
 
   def screen_reset(self, sequence: bytes) -> None:
@@ -321,7 +319,6 @@ class _Inert:
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
-    anchor: float = 0.0,
     anchors: tuple[float, ...] = (),
   ) -> None:
     pass

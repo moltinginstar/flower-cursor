@@ -24,7 +24,9 @@ from .lifecycle import CursorCell
 class Drawing(Protocol):
   """What a window asks of whatever draws for it."""
 
-  def move_to(self, cell: CursorCell) -> None: ...
+  def move_to(self, cell: CursorCell, anchor: float = 0.0) -> None:
+    """The caret is at *cell*, *anchor* of the way across it; see `cursor_shape`."""
+    ...
 
   def screen_reset(self, sequence: bytes) -> None: ...
 
@@ -37,14 +39,12 @@ class Drawing(Protocol):
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
-    anchor: float = 0.0,
     anchors: tuple[float, ...] = (),
   ) -> None:
     """Draw a frame: the caret at *cell*, and the cursors the child declared.
 
     *cells* may include the caret's own, which has its flower already.
-    *anchor* is where in its cell the caret's flower stands, and *anchors*
-    the same for each of *cells*; see `cursor_shape`.
+    *anchors* is where in its cell each of *cells* is, as for `move_to`.
     """
     ...
 
@@ -147,8 +147,8 @@ class LocalDrawing:
     self.renderer = FlowerRenderer(self.runtime.pose_library, write, compositor=compositor)
     self.buzz = _open_buzz(recipe.volume, report, open_device)
 
-  def move_to(self, cell: CursorCell) -> None:
-    self.runtime.move_to(cell)
+  def move_to(self, cell: CursorCell, anchor: float = 0.0) -> None:
+    self.runtime.move_to(cell, anchor)
 
   def screen_reset(self, sequence: bytes) -> None:
     """The child erased or switched the screen; the flowers on it are gone."""
@@ -170,7 +170,6 @@ class LocalDrawing:
     window_size: tuple[int, int, int, int] | None,
     drawing: bool,
     cells: tuple[CursorCell, ...],
-    anchor: float = 0.0,
     anchors: tuple[float, ...] = (),
   ) -> None:
     self.renderer.flush_pending()
@@ -178,7 +177,6 @@ class LocalDrawing:
       return
     viewport = ViewportGeometry.measured(*window_size)
     self.runtime.set_geometry(viewport, self.renderer.layout)
-    self.runtime.cell_anchor = anchor
     self.runtime.update(duration)
     visuals = self.runtime.visuals()
     if drawing:

@@ -123,6 +123,7 @@ class IdleBee:
     self._heading = 0.0
     self.cell: CursorCell | None = None
     self.target: CursorCell | None = None
+    self._target_anchor = 0.0
     self.viewport: ViewportGeometry | None = None
     self.size = (50, 45)
     self._next_size = self.size
@@ -198,10 +199,11 @@ class IdleBee:
       self.departure_time = self.rng.uniform(1.6, 2.3)
       self._plan_departure()
 
-  def move_to(self, cell: CursorCell) -> None:
-    if cell == self.target:
+  def move_to(self, cell: CursorCell, cell_anchor: float = 0.0) -> None:
+    if (cell, cell_anchor) == (self.target, self._target_anchor):
       return
     self.target = cell
+    self._target_anchor = cell_anchor
     self._sample_wait()
     self.leave()
 

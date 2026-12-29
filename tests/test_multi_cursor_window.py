@@ -16,15 +16,17 @@ from flower_cursor.multi_cursor import CLEAR_ALL
 class _Drawing:
   def __init__(self) -> None:
     self.frames: list[tuple[CursorCell | None, tuple[CursorCell, ...]]] = []
+    self.moved: tuple[CursorCell | None, float] = (None, EDGE)
     self.anchors: list[tuple[float, tuple[float, ...]]] = []
 
-  def move_to(self, cell: CursorCell) -> None: ...
+  def move_to(self, cell: CursorCell, anchor: float) -> None:
+    self.moved = (cell, anchor)
 
   def screen_reset(self, sequence: bytes) -> None: ...
 
-  def tick(self, duration, cell, window_size, visible, cells, anchor, anchors) -> None:
+  def tick(self, duration, cell, window_size, visible, cells, anchors) -> None:
     self.frames.append((cell, cells))
-    self.anchors.append((anchor, anchors))
+    self.anchors.append((self.moved[1], anchors))
 
 
 @pytest.fixture

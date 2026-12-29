@@ -154,13 +154,14 @@ def scene():
 
 @pytest.mark.parametrize("cell", [A, CursorCell(0, 0), CursorCell(0, 50)])
 @pytest.mark.parametrize("custom", [False, True])
-def test_real_rest_tracks_rendered_head_with_top_crop_left_crop_and_custom_layout(cell, custom):
+@pytest.mark.parametrize("cell_anchor", [0.0, 0.5])
+def test_real_rest_tracks_rendered_head_with_top_crop_left_crop_and_custom_layout(cell, custom, cell_anchor):
   runtime = LayeredRuntime(DEFAULT_MANIFEST, bee_rng=random.Random(31))
   compositor = LayeredCompositor(DEFAULT_MANIFEST)
   options = {"columns": 7, "rows": 3, "anchor_columns": 2, "anchor_rows": 2} if custom else {}
   renderer = FlowerRenderer(runtime.pose_library, lambda _: None, compositor=compositor, canvas_scale=2, **options)
   runtime.set_geometry(VIEWPORT, renderer.layout)
-  runtime.move_to(cell)
+  runtime.move_to(cell, cell_anchor)
   runtime.bee.interval = runtime.bee.wait = 10.0
   advance(runtime, 15)
   width = ((7 if custom else 5) * 16 - 8) * 2
@@ -174,7 +175,7 @@ def test_real_rest_tracks_rendered_head_with_top_crop_left_crop_and_custom_layou
     local = tuple(sum(compositor.records[a.name]["head"][i] * w for a, w in flower.samples) for i in range(2))
     anchors = (2, 2) if custom else (3, 1)
     left = (cell.column - anchors[0]) * 16
-    left += round(anchors[0] * 16 - runtime.pose_library.root_anchor[0] * width)
+    left += round((anchors[0] + cell_anchor) * 16 - runtime.pose_library.root_anchor[0] * width)
     top = (cell.row - anchors[1]) * 33 + 2
     head = (left + local[0] * width, top + local[1] * height)
     assert runtime.bee.head == pytest.approx(head)
@@ -185,12 +186,6 @@ def test_real_rest_tracks_rendered_head_with_top_crop_left_crop_and_custom_layou
     contact = tuple(h + offset for h, offset in zip(head, runtime.bee.landing_offset))
     assert feet == pytest.approx(contact, abs=0.5)
     assert runtime.bee.size == expected_size
-  # A program picking a block moves the bloom under a resting bee, which follows.
-  runtime.cell_anchor = 0.5
-  advance(runtime, 1)
-  assert runtime.bee.head[0] == pytest.approx(head[0] + 0.5 * 16, abs=4)
-  foot = runtime.bee.x + (anchor[0] - 0.5) * expected_size[0]
-  assert foot == pytest.approx(runtime.bee.head[0] + runtime.bee.landing_offset[0], abs=0.5)
 
 
 def test_full_visit_crosses_viewport_at_constant_size_and_renderer_reclaims_id(scene):

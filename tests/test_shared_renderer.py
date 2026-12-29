@@ -182,8 +182,9 @@ def test_the_renderer_draws_what_this_process_would_have(renderer):
     for _ in range(10):
       target.tick(1 / 60, CursorCell(5, 10), SIZE, True, ())
     # The program picks a block, and declares a cursor of each shape.
+    target.move_to(CursorCell(5, 10), 0.5)
     for _ in range(10):
-      target.tick(1 / 60, CursorCell(5, 10), SIZE, True, (CursorCell(7, 1), CursorCell(8, 1)), 0.5, (0.5, 0.0))
+      target.tick(1 / 60, CursorCell(5, 10), SIZE, True, (CursorCell(7, 1), CursorCell(8, 1)), (0.5, 0.0))
     target.wither()
     for _ in range(10):
       target.tick(1 / 60, CursorCell(5, 10), SIZE, False, ())
@@ -209,11 +210,12 @@ def test_a_renderer_that_goes_away_leaves_the_window_drawing_for_itself(renderer
   first, last = drawing._images
   # The renderer's end of this window's connection closes under it.
   drawing._connection.shutdown(socket.SHUT_RDWR)
-  drawing.move_to(CursorCell(6, 10))
+  drawing.move_to(CursorCell(6, 10), 0.5)
   drawing.tick(1 / 60, CursorCell(6, 10), SIZE, True, ())
   assert shared.delete_range(first, last) in written
   assert built and drawing.local is built[0]
   assert built[0].runtime.active is not None, "the queued move was not replayed"
+  assert built[0].runtime.visuals()[-1].cell_anchor == 0.5
   drawing.close()
 
 

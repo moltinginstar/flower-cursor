@@ -82,9 +82,9 @@ resets unset it, and so does entering the alternate screen, which mode 1049 undo
 Shapes saved and restored with DECSC and DECRC alone are not tracked.
 
 A new shape is only drawn once a caret position requested after it has arrived, because an editor
-leaving insert mode picks a block and steps left at the same time. The flower then shifts across its
-cell without regrowing, and one already withering stays where it stood. Extra cursors each use the
-shape they were declared with.
+leaving insert mode picks a block and steps left at the same time. Crossing the cell is then a cursor
+move like any other: the flower withers where it stood and a new one grows at the new spot, and a
+visiting bee leaves. Extra cursors each use the shape they were declared with.
 
 ## Multiple cursors
 

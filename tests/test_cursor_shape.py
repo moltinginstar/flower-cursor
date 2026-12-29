@@ -69,19 +69,47 @@ def grown() -> LayeredRuntime:
   return runtime
 
 
-def test_a_new_shape_moves_the_flower_across_its_cell_without_regrowing_it() -> None:
+def test_a_new_shape_in_the_same_cell_withers_one_flower_and_grows_the_next() -> None:
   runtime = grown()
-  (before,) = runtime.visuals()
-  runtime.cell_anchor = MIDDLE
-  runtime.update(0)
-  (moved,) = runtime.visuals()
-  assert (before.cell_anchor, moved.cell_anchor) == (EDGE, MIDDLE)
-  assert (moved.identifier, moved.pose) == (before.identifier, before.pose)
+  (edge,) = runtime.visuals()
+  runtime.move_to(CursorCell(5, 10), MIDDLE)
+  runtime.update(1 / 60)
+  leaving, sprouting = runtime.visuals()
+  assert (leaving.identifier, leaving.cell_anchor) == (edge.identifier, EDGE)
+  assert (sprouting.cell, sprouting.cell_anchor) == (edge.cell, MIDDLE)
+  assert leaving.pose.vitality < edge.pose.vitality
+  assert sprouting.pose.stem < edge.pose.stem
+  for _ in range(240):
+    runtime.move_to(CursorCell(5, 10), MIDDLE)
+    runtime.update(1 / 60)
+  (left,) = runtime.visuals()
+  assert (left.identifier, left.cell_anchor) == (sprouting.identifier, MIDDLE)
+
+
+def test_going_straight_back_to_a_shape_revives_the_flower_it_had() -> None:
+  runtime = grown()
+  (edge,) = runtime.visuals()
+  runtime.move_to(CursorCell(5, 10), MIDDLE)
+  runtime.update(1 / 60)
+  runtime.move_to(CursorCell(5, 10), EDGE)
+  assert runtime.active is not None
+  assert runtime.active.flower.identifier == edge.identifier
 
 
 def test_a_flower_left_behind_keeps_its_place_when_the_shape_changes() -> None:
   runtime = grown()
-  runtime.move_to(CursorCell(5, 9))
-  runtime.cell_anchor = MIDDLE
+  runtime.move_to(CursorCell(5, 9), MIDDLE)
   runtime.update(1 / 60)
   assert {visual.cell.column: visual.cell_anchor for visual in runtime.visuals()} == {10: EDGE, 9: MIDDLE}
+
+
+def test_a_new_shape_sends_a_resting_bee_off_like_any_move() -> None:
+  runtime = grown()
+  runtime.bee.interval = runtime.bee.wait = 0.1
+  for _ in range(60 * 20):
+    runtime.update(1 / 60)
+    if runtime.bee.visible and runtime.bee.age >= runtime.bee.touchdown_time:
+      break
+  assert runtime.bee.visible and runtime.bee.departure is None
+  runtime.move_to(CursorCell(5, 10), MIDDLE)
+  assert runtime.bee.departure is not None

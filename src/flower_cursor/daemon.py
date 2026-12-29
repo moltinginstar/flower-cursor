@@ -79,7 +79,7 @@ def _apply(drawing: LocalDrawing, events) -> None:
   for event in events:
     kind = event[0]
     if kind == "move":
-      drawing.move_to(CursorCell(int(event[1]), int(event[2])))
+      drawing.move_to(CursorCell(int(event[1]), int(event[2])), float(event[3]))
     elif kind == "screen":
       drawing.screen_reset(str(event[1]).encode("latin-1"))
     elif kind == "wither":
@@ -138,7 +138,6 @@ def serve_window(connection: socket.socket, shared: _Shared) -> None:
           None if size is None else (int(size[0]), int(size[1]), int(size[2]), int(size[3])),
           bool(message.get("drawing")),
           tuple(CursorCell(int(c[0]), int(c[1])) for c in message.get("cells", ())),
-          float(message.get("anchor", 0.0)),
           tuple(float(anchor) for anchor in message.get("anchors", ())),
         )
       elif kind == "close":

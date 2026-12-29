@@ -200,8 +200,7 @@ class MultiCursorFlowers:
           continue
         builds -= 1
         grown = self._grown[index] = self._grow()
-      grown.runtime.move_to(cell)
-      grown.runtime.cell_anchor = self._anchors.get(cell, 0.0)
+      grown.runtime.move_to(cell, self._anchors.get(cell, 0.0))
       grown.runtime.update(duration)
 
   def _grow(self) -> _Grown:
