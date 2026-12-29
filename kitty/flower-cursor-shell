@@ -121,10 +121,10 @@ export FLOWER_CURSOR_KITTY_SHELL
 # Kitty passed them to the shell inside. `-x` follows the interpreter symlink,
 # so a runtime whose Python has since been removed counts as missing.
 RUNTIME="$ROOT/.runtime"
-REPAIR="run 'sh $ROOT/install.sh' to repair it"
+REPAIR="to repair it, run: sh '$ROOT/install.sh'"
 
-# Set by the bootstrap below when the runtime's interpreter starts but the
-# package will not import: this is that window coming back for its shell.
+# Set by the bootstrap below when the wrapper will not import or start, or
+# breaks while running: this is that window coming back for a shell.
 if [ -n "${FLOWER_CURSOR_LAUNCH_FAILED-}" ]; then
   unset FLOWER_CURSOR_LAUNCH_FAILED
   plain_shell
@@ -137,17 +137,21 @@ fi
 
 # -I keeps the user's PYTHONPATH and the window's working directory out of
 # the runtime's imports; the environment the shell inherits is untouched.
-# Only the import is guarded: once the observer starts, the shell's exit
-# status is the window's, and a drawing that fails costs the window its
-# flowers and not its shell.
+# The shell's exit status is the window's. If the wrapper itself fails, before
+# the shell has started or after, the window gets a plain one, with the two
+# signals Python ignores put back so that they are not ignored in there too.
 exec "$RUNTIME/bin/python" -I -c '
-import os, sys
+import os, signal, sys
+launcher, repair = sys.argv[1:]
+sys.argv = ["flower-cursor"]
 try:
   from flower_cursor.observer import main
+  status = main([])
 except Exception as error:
-  print(f"flower-cursor: the runtime is broken ({error}); {sys.argv[2]}", file=sys.stderr)
+  print(f"flower-cursor: the wrapper failed ({error}); {repair}", file=sys.stderr)
+  for number in (signal.SIGPIPE, signal.SIGXFSZ):
+    signal.signal(number, signal.SIG_DFL)
   os.environ["FLOWER_CURSOR_LAUNCH_FAILED"] = "1"
-  os.execv("/bin/sh", ["/bin/sh", sys.argv[1]])
-sys.argv = ["flower-cursor"]
-sys.exit(main([]))
+  os.execv("/bin/sh", ["/bin/sh", launcher])
+sys.exit(status)
 ' "$0" "$REPAIR"

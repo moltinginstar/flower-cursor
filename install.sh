@@ -4,6 +4,11 @@ set -eu
 
 REPO="https://github.com/moltinginstar/flower-cursor"
 DIR="${FLOWER_CURSOR_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flower-cursor}"
+# Kitty is told this path and starts from a directory of its own.
+case "$DIR" in
+/*) ;;
+*) DIR="$PWD/$DIR" ;;
+esac
 BEGIN="# >>> flower-cursor >>>"
 END="# <<< flower-cursor <<<"
 
@@ -131,25 +136,40 @@ kept_settings() {
 # Drop the flower-cursor block and keep every other line. A block is only a block once
 # its end marker turns up: if the user has removed or reflowed that line, the
 # held-back lines are printed again rather than swallowed, because otherwise a
-# --uninstall or a second --configure would silently delete the whole remainder
-# of the user's kitty.conf.
+# --uninstall or a second --configure would silently delete everything from
+# there to the next block, or to the end of the user's kitty.conf.
 without_block() {
   [ -f "$KITTY_CONFIG" ] || return 0
   awk -v b="$BEGIN" -v e="$END" '
+        $0 == b {
+            if (skip == 1) { printf "%s", held; open = 1 }
+            skip = 1
+            held = $0 "\n"
+            next
+        }
         skip == 1 {
             held = held $0 "\n"
             if ($0 == e) { skip = 0; held = "" }
             next
         }
-        $0 == b { skip = 1; held = $0 "\n"; next }
         { print }
         END {
-            if (skip == 1) {
-                printf "%s", held
+            if (skip == 1) { printf "%s", held; open = 1 }
+            if (open) {
                 print "install.sh: warning: no end marker after " b " in your kitty.conf;" > "/dev/stderr"
                 print "  leaving those lines alone. Remove them by hand if they came from flower-cursor." > "/dev/stderr"
             }
         }
+    ' "$KITTY_CONFIG"
+}
+
+# Whether there is a whole block to take out.
+has_block() {
+  [ -f "$KITTY_CONFIG" ] || return 1
+  awk -v b="$BEGIN" -v e="$END" '
+        $0 == b { inside = 1 }
+        $0 == e && inside { found = 1; exit }
+        END { exit !found }
     ' "$KITTY_CONFIG"
 }
 
@@ -213,6 +233,10 @@ if [ "$uninstall" -eq 1 ]; then
   if ! grep -qxF "$BEGIN" "$KITTY_CONFIG" 2>/dev/null; then
     echo "Nothing to remove: $KITTY_CONFIG has no flower-cursor settings in it."
     exit 0
+  fi
+  if ! has_block; then
+    without_block >/dev/null
+    exit 1
   fi
   without_block | apply
   [ "$dry_run" -eq 1 ] || echo "Removed the flower-cursor settings from $KITTY_CONFIG."

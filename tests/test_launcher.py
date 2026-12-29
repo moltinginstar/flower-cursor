@@ -89,7 +89,7 @@ def test_a_missing_runtime_opens_the_users_shell(checkout: Path, tmp_path: Path)
   result = _launch(checkout, _environment(tmp_path), tmp_path)
   assert result.returncode == 0
   assert result.stdout == f"shell:{tmp_path}:-l -i\n"
-  assert f"sh {checkout}/install.sh" in result.stderr
+  assert f"sh '{checkout}/install.sh'" in result.stderr
 
 
 def test_a_runtime_whose_python_is_gone_opens_the_users_shell(checkout: Path, tmp_path: Path) -> None:
@@ -113,8 +113,27 @@ def test_a_runtime_that_cannot_import_the_package_opens_the_users_shell(checkout
   result = _launch(checkout, env, REPOSITORY / "src")
   assert result.returncode == 0
   assert result.stdout == f"shell:{REPOSITORY / 'src'}:-l -i\n"
-  assert "the runtime is broken" in result.stderr
-  assert f"sh {checkout}/install.sh" in result.stderr
+  assert "the wrapper failed (No module named 'flower_cursor')" in result.stderr
+  assert f"sh '{checkout}/install.sh'" in result.stderr
+
+
+@pytest.mark.parametrize(
+  ("body", "status", "output"),
+  [("raise OSError('out of ptys')", 0, "shell:{}:-l -i\n"), ("return 3", 3, ""), ("raise SystemExit(4)", 4, "")],
+)
+def test_a_wrapper_that_breaks_leaves_a_shell(
+  checkout: Path, tmp_path: Path, body: str, status: int, output: str
+) -> None:
+  package = tmp_path / "library" / "flower_cursor"
+  package.mkdir(parents=True)
+  (package / "__init__.py").touch()
+  (package / "observer.py").write_text(f"def main(arguments):\n  {body}\n")
+  # Everything but the isolation, which would keep the stand-in out.
+  _fake_runtime(checkout, f"shift\nPYTHONPATH='{package.parent}' exec '{sys.executable}' \"$@\"\n")
+  result = _launch(checkout, _environment(tmp_path), tmp_path)
+  assert result.returncode == status
+  assert result.stdout == output.format(tmp_path)
+  assert ("out of ptys" in result.stderr) == (status == 0)
 
 
 def test_the_fallback_marker_does_not_reach_the_shell(checkout: Path, tmp_path: Path) -> None:
@@ -287,3 +306,54 @@ def test_configuring_again_keeps_the_settings_it_was_not_given(checkout: Path, t
   assert "env FLOWER_CURSOR_SPECIES=dahlia" in config.read_text()
   assert "env FLOWER_CURSOR_BUZZ=1" in config.read_text()
   assert config.read_text().count("shell ") == 1
+
+
+_BEGIN = "# >>> flower-cursor >>>\n"
+_END = "# <<< flower-cursor <<<\n"
+
+
+def test_a_block_with_no_end_does_not_take_the_users_lines_with_it(checkout: Path, tmp_path: Path) -> None:
+  mine = f"font_size 13\n{_BEGIN}shell old\nmap f1 new_tab\n"
+  config = _config(tmp_path / ".config" / "kitty" / "kitty.conf", mine)
+  for _ in range(2):
+    result = _configure(checkout, tmp_path, "--configure")
+    assert result.returncode == 0
+    assert "no end marker" in result.stderr
+    assert config.read_text().startswith(mine + _BEGIN)
+    assert config.read_text().count(_END) == 1
+  result = _configure(checkout, tmp_path, "--uninstall")
+  assert result.returncode == 0
+  assert "no end marker" in result.stderr
+  assert config.read_text() == mine
+
+
+def test_uninstalling_does_not_claim_what_it_did_not_do(checkout: Path, tmp_path: Path) -> None:
+  mine = f"{_BEGIN}shell old\nmap f1 new_tab\n"
+  config = _config(tmp_path / ".config" / "kitty" / "kitty.conf", mine)
+  result = _configure(checkout, tmp_path, "--uninstall")
+  assert result.returncode == 1
+  assert "no end marker" in result.stderr
+  assert "Removed" not in result.stdout
+  assert config.read_text() == mine
+
+
+def test_kitty_is_given_a_whole_path(checkout: Path, tmp_path: Path) -> None:
+  # Not run from a checkout, so it goes by the variable.
+  script = tmp_path / "elsewhere" / "install.sh"
+  script.parent.mkdir()
+  shutil.copy2(checkout / "install.sh", script)
+  env = _environment(tmp_path) | {"FLOWER_CURSOR_DIR": "some/where"}
+  _script(tmp_path / "bin" / "uv", "exit 0\n")
+  _script(tmp_path / "bin" / "git", "exit 0\n")
+  result = subprocess.run(
+    ["sh", str(script), "--configure"],
+    cwd=tmp_path,
+    env=env,
+    capture_output=True,
+    text=True,
+    timeout=20,
+    check=False,
+  )
+  assert result.returncode == 0, result.stderr
+  config = (tmp_path / ".config" / "kitty" / "kitty.conf").read_text()
+  assert f"shell {tmp_path}/some/where/kitty/flower-cursor-shell\n" in config
