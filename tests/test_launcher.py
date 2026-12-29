@@ -133,6 +133,17 @@ def test_environment_lookup_goes_straight_to_the_shell(checkout: Path, tmp_path:
   assert result.stdout == f"shell:{tmp_path}:-l -i -c command env -0\n"
 
 
+@pytest.mark.parametrize("missing", ["/nowhere/fish", "/usr", "no-such-shell-anywhere"])
+def test_a_shell_that_cannot_run_is_not_the_one_opened(checkout: Path, tmp_path: Path, missing: str) -> None:
+  # The account's own shell is the next choice, and here that one is gone too.
+  env = _environment(tmp_path) | {"SHELL": missing}
+  for lookup in ("getent", "dscl"):
+    _script(tmp_path / "bin" / lookup, "echo UserShell: /nowhere/zsh\n")
+  _script(tmp_path / "bin" / "kitten", 'printf "kitten:%s\\n" "$@"\n')
+  assert _launch(checkout, env, tmp_path).stdout.splitlines()[-1] == "kitten:/bin/sh"
+  assert _launch(checkout, env, tmp_path, "-c", "echo answered").stdout == "answered\n"
+
+
 def _install(checkout: Path, tmp_path: Path, *args: str) -> list[str]:
   """Run the installer against a recording uv and return the sync it asked for."""
   env = _environment(tmp_path)

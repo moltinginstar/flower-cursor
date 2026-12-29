@@ -8,9 +8,10 @@
 set -u
 
 # The same resolution as `user_shell` in src/flower_cursor/kitty_shell.py:
-# $SHELL unless it names this wrapper, then the login shell out of the passwd
-# database, then /bin/sh. The two have to agree, because which one runs a
-# window depends only on whether Python could be started.
+# $SHELL unless it names this wrapper or cannot be run, then the login shell out
+# of the passwd database if that can be run, then /bin/sh. The two have to
+# agree, because which one runs a window depends only on whether Python could be
+# started.
 passwd_shell() {
   user=$(id -un 2>/dev/null) || return 0
   if command -v getent >/dev/null 2>&1; then
@@ -28,14 +29,23 @@ shell_name() {
   echo "${name##*/}"
 }
 
+# Whether $1 is a program that can be started. A $SHELL left behind by an
+# uninstalled shell is not, and a window handed to one closes as it opens. Only
+# builtins, because the `read_from_shell` branch below must not fork.
+runs() {
+  case "$1" in
+  */*) [ -x "$1" ] && [ ! -d "$1" ] ;;
+  *) command -v "$1" >/dev/null 2>&1 ;;
+  esac
+}
+
 real_shell() {
   case "$(shell_name)" in
-  '' | flower-cursor | flower-cursor-shell)
-    shell=$(passwd_shell)
-    [ -n "$shell" ] && echo "$shell" || echo "/bin/sh"
-    ;;
-  *) echo "$SHELL" ;;
+  '' | flower-cursor | flower-cursor-shell) ;;
+  *) runs "$SHELL" && echo "$SHELL" && return ;;
   esac
+  shell=$(passwd_shell)
+  if [ -n "$shell" ] && runs "$shell"; then echo "$shell"; else echo /bin/sh; fi
 }
 
 kitten_exe() {
@@ -79,9 +89,10 @@ if [ "$#" -gt 0 ]; then
   # Not `real_shell`, because a passwd lookup forks.
   name=${SHELL-}
   case "${name##*/}" in
-  '' | flower-cursor | flower-cursor-shell) exec /bin/sh "$@" ;;
-  *) exec "$SHELL" "$@" ;;
+  '' | flower-cursor | flower-cursor-shell) ;;
+  *) runs "$SHELL" && exec "$SHELL" "$@" ;;
   esac
+  exec /bin/sh "$@"
 fi
 
 # Kitty titles a window after the program it started until that program says
@@ -127,8 +138,8 @@ fi
 # -I keeps the user's PYTHONPATH and the window's working directory out of
 # the runtime's imports; the environment the shell inherits is untouched.
 # Only the import is guarded: once the observer starts, the shell's exit
-# status is the window's, and the observer hands over to a plain shell
-# itself if it cannot draw.
+# status is the window's, and a drawing that fails costs the window its
+# flowers and not its shell.
 exec "$RUNTIME/bin/python" -I -c '
 import os, sys
 try:
