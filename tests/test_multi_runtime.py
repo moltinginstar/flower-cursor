@@ -103,10 +103,12 @@ def test_each_flower_and_each_copy_stands_where_its_own_cursor_points() -> None:
 
 def test_copies_stop_once_the_cursors_fit_again() -> None:
   flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
+  primary = (FlowerVisual(identifier=1, cell=CursorCell(9, 9), pose=None, asset=None),)
   flowers.update(cells(40), 1 / 60)
+  assert sum(visual.appearance is not None for visual in flowers.visuals(primary, 1)) == 40
   settle(flowers, cells(2))
   assert not flowers.degraded
-  assert all(visual.appearance is None for visual in flowers.visuals((), None))
+  assert all(visual.appearance is None for visual in flowers.visuals(primary, 1))
 
 
 def test_the_visitor_belongs_to_the_real_caret_alone() -> None:
@@ -202,6 +204,25 @@ def test_withered_extras_grow_back_when_the_window_returns() -> None:
   settle(flowers, marks)
   slots = serving(flowers)
   flowers.begin_withering()
+  # Soon enough and they are the same flowers, recovering where they stand.
+  settle(flowers, marks)
+  assert serving(flowers) == slots
+  assert len(flowers.visuals((), None)) == 3
+
+  flowers.begin_withering()
+  for _ in range(90):
+    flowers.advance(1 / 60)
   settle(flowers, marks)
   assert serving(flowers).keys() == set(marks)
+  assert not set(serving(flowers).values()) & set(slots.values())
+
+
+def test_extras_that_scrolled_away_do_not_come_back_to_the_cell_they_left() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=8)
+  marks = column(1, 5, 9)
+  settle(flowers, marks)
+  slots = serving(flowers)
+  flowers.begin_withering()
+  for _ in range(4):
+    flowers.update(marks, 1 / 60, scrolled=1)
   assert not set(serving(flowers).values()) & set(slots.values())

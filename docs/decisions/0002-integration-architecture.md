@@ -122,8 +122,8 @@ integration is needed:
 - the state query (`CSI > 100 SP q`) still reaches Kitty, but Kitty's reply, now empty, is swapped
   for the cursors the wrapper is tracking, so applications read back what they set
 - up to 12 cursors (`--unique-flowers`) each get a flower with its own lifecycle; past that, every
-  cursor shows a copy of the main flower, transmitted once (`a=T`) and placed at each cursor
-  (`a=p`, about 60 bytes each)
+  cursor shows a copy of the main flower, sent once per changed frame (`a=t`) and placed at
+  each cursor (`a=p`, about 60 bytes each)
 - an editor may declare the caret's own cell too (Neovim does). It is reported back like the rest,
   but gets no second flower. The caret's position has to be asked for, so a new set is only drawn once a
   position requested after it has arrived; until then the caret could be matched to the wrong cursor

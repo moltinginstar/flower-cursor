@@ -2,7 +2,7 @@
 
 ## How it draws
 
-The wrapper runs your shell in its own PTY, asks Kitty where the cursor is 30 times a second, hides the native cursor, and puts the terminal back when it exits. To log what it does:
+The wrapper runs your shell in its own PTY, asks Kitty where the cursor is (up to 30 times a second after anything that may have moved it, otherwise twice a second), hides the native cursor, and puts the terminal back when it exits. To log what it does:
 
 ```sh
 uv run flower-cursor --log /tmp/flower-cursor.log

@@ -116,14 +116,20 @@ class LocalDrawing:
     self.flowers = MultiCursorFlowers(manifest, independent_limit=recipe.unique_flowers, garden=garden)
     self.renderer = FlowerRenderer(self.runtime.pose_library, write, compositor=compositor)
     self.buzz = _open_buzz(recipe.volume, report, open_device)
+    self._scrolled = 0
 
-  def move_to(self, cell: CursorCell, cell_anchor: float, anchor_id: int, anchor_offset: int = 0) -> None:
+  def move_to(
+    self, cell: CursorCell, cell_anchor: float, anchor_id: int, anchor_offset: int = 0, scrolled: int = 0
+  ) -> None:
     """The caret is at *cell*, and the anchor *anchor_id* went *anchor_offset* columns past it.
 
     *cell_anchor* is how far across the cell it stands; see `cursor_shape`.
+    *scrolled* counts the times the text has scrolled, taking with it every
+    flower that is not under a cursor.
     """
+    self._scrolled = scrolled
     self.renderer.anchor(anchor_id, CursorCell(cell.row, cell.column + anchor_offset))
-    self.runtime.move_to(cell, cell_anchor)
+    self.runtime.move_to(cell, cell_anchor, scrolled)
 
   def screen_reset(self) -> None:
     """The child erased or switched the screen; the flowers on it are gone."""
@@ -162,7 +168,7 @@ class LocalDrawing:
     self.runtime.update(duration)
     visuals = self.runtime.visuals()
     if drawing:
-      self.flowers.update(cells, duration, caret=cell, anchors=anchors)
+      self.flowers.update(cells, duration, caret=cell, anchors=anchors, scrolled=self._scrolled)
     else:
       # Nothing is paired to a cursor any more, so the flowers left
       # behind only have to finish leaving.

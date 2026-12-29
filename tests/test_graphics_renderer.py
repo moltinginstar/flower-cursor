@@ -5,8 +5,9 @@ import pytest
 from graphics import commands, drawn
 from PIL import Image
 
+from flower_cursor.geometry import ViewportGeometry
 from flower_cursor.graphics_renderer import FlowerRenderer
-from flower_cursor.layered import LayeredCompositor, LayeredRuntime
+from flower_cursor.layered import BeeVisual, LayeredCompositor, LayeredRuntime
 from flower_cursor.lifecycle import CursorCell
 from flower_cursor.pose_library import PoseLibrary
 from flower_cursor.settings import DEFAULT_MANIFEST
@@ -129,6 +130,24 @@ def test_each_flower_owns_its_image_even_when_the_pose_is_shared() -> None:
   assert {int(p["p"]) for p in transfers} == {visual.identifier, other.identifier}
 
 
+def test_the_bee_hangs_on_the_anchor_the_caret_has_now() -> None:
+  viewport = ViewportGeometry(30, 100, 1600, 990)
+  runtime, compositor = grown()
+  renderer, writes = hanging_at(A, compositor)
+  runtime.set_geometry(viewport, renderer.layout)
+  runtime.bee.interval = runtime.bee.wait = 1.0
+  for _ in range(180):
+    runtime.update(1 / 60)
+  (visitor,) = (visual for visual in runtime.visuals() if isinstance(visual, BeeVisual))
+  renderer.render((visitor,), A, viewport=viewport)
+  second = renderer.anchor_ids[1]
+  renderer.anchor(second, B)
+  writes.clear()
+  renderer.render((visitor,), B, viewport=viewport)
+  (placed,) = [p for p, _ in commands(b"".join(writes)) if p.get("a") == "p"]
+  assert placed["P"] == str(second)
+
+
 @pytest.mark.parametrize("clear", [False, True])
 def test_renderer_frees_removed_images_and_cleanup_is_idempotent(clear: bool) -> None:
   runtime, compositor = grown()
@@ -143,7 +162,7 @@ def test_renderer_frees_removed_images_and_cleanup_is_idempotent(clear: bool) ->
     renderer.render((), A)
 
   operations = [parameters for parameters, _ in commands(b"".join(writes))]
-  assert operations.pop(0) == {"a": "d", "d": "I", "i": image_id, "p": "1", "q": "2"}
+  assert operations.pop(0) == {"a": "d", "d": "I", "i": image_id, "q": "2"}
   # The anchor stays for the next flower, and goes once there will be none.
   anchor = {"a": "d", "d": "I", "i": str(renderer.anchor_ids[0]), "q": "2"}
   assert operations == ([anchor] if clear else [])

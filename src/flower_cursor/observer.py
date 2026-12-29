@@ -143,6 +143,8 @@ class _Question:
   printed: int
   moved: int
   after_character: bool
+  feeds: int
+  scrolls: int
 
 
 class _Window:
@@ -175,6 +177,8 @@ class _Window:
     self.previous: CursorCell | None = None
     self.current_cell: CursorCell | None = None
     self._last_answer: tuple[CursorCell, _Question, int] | None = None
+    # Counts the times the text is known to have scrolled between two reports.
+    self._scrolled = 0
     self.output_arbiter = OutputArbiter(self.outgoing.append)
     self.output_arbiter.on_error = self.on_error
     # Kitty draws the cursors an application declares and offers no way to
@@ -192,10 +196,9 @@ class _Window:
     self.shape = CursorShapeTracker()
     self._shape = self.shape.shape
     self.anchors: tuple[float, ...] = ()
-    # An application that draws its own caret hides the terminal's first,
-    # and the flower is the terminal's. The extra cursors an application
-    # declares are not: it asked for those to be drawn, so they keep their
-    # flowers either way.
+    # An application that draws its own caret hides the terminal's first, and
+    # the flower is the terminal's, so it goes. The flowers on any extra
+    # cursors go with it, although Kitty would have kept drawing those.
     self.native_cursor = NativeCursorPolicy()
     self._child_shows_cursor = True
     self.reply_filter = MultiCursorReplyFilter(self.tracker)
@@ -280,6 +283,20 @@ class _Window:
     question = _Question(anchor, self._screen, self._declaration, *self.output_arbiter.trail)
     return b"" if anchor is None else plant_anchor(anchor), question
 
+  def _note_scrolling(self, question: _Question) -> None:
+    """Count a scroll if the child has made one since the last report.
+
+    A line feed scrolls only at the bottom of the screen, and programs also
+    use it just to go down a line, so it counts once there have been more of
+    them than there were lines left below the cursor.
+    """
+    if self._last_answer is None:
+      return
+    cell, asked, _ = self._last_answer
+    row = cell.row + question.feeds - asked.feeds
+    if question.scrolls != asked.scrolls or not 0 <= row < self.tracker.screen_size[0]:
+      self._scrolled += 1
+
   def _standing(self, cell: CursorCell, question: _Question) -> tuple[CursorCell, int]:
     """Where the cursor is drawn, and how far to its right the anchor went.
 
@@ -308,6 +325,7 @@ class _Window:
     if question.declared != self._declaration:
       self._discard(question.anchor)
       return
+    self._note_scrolling(question)
     cell, offset = self._standing(reported, question)
     self.current_cell = cell
     self.tracker.main_cursor = cell
@@ -317,7 +335,7 @@ class _Window:
     # handed to the child, must not call the withering flower back.
     if question.anchor is not None:
       if self.drawing_caret and self.link.connected:
-        self.link.tell("move", cell.row, cell.column, self.shape.anchor, question.anchor, offset)
+        self.link.tell("move", cell.row, cell.column, self.shape.anchor, question.anchor, offset, self._scrolled)
       else:
         self._discard(question.anchor)
     if cell == self.previous:

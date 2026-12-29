@@ -214,25 +214,13 @@ class FlowerRenderer:
       else:
         place_image(image_id=image_id, placement_id=visual.identifier, hang=hang, z_index=z_index, write=self._write)
       if previous is not None and previous[2] != image_id and previous[2] not in retired:
-        delete_placement(
-          image_id=previous[2],
-          placement_id=visual.identifier,
-          # Freeing the data of a shared image would erase every other
-          # copy; the retired image is deleted once, below.
-          free_data=previous[2] not in shared_ids,
-          write=self._write,
-        )
+        self._delete(previous[2], visual.identifier, shared_ids)
       self._placements[visual.identifier] = (placement, pixels, image_id)
 
     for identifier in set(self._placements) - visible_ids:
       image_id = self._placements[identifier][2]
       if image_id not in retired:
-        delete_placement(
-          image_id=image_id,
-          placement_id=identifier,
-          free_data=image_id not in shared_ids,
-          write=self._write,
-        )
+        self._delete(image_id, identifier, shared_ids)
       del self._placements[identifier]
       self._release_image_base(identifier)
     for appearance in set(self._shared) - shared_seen:
@@ -253,12 +241,7 @@ class FlowerRenderer:
   def clear(self) -> None:
     for identifier, (_, _, image_id) in tuple(self._placements.items()):
       if image_id not in self._shared_ids:
-        delete_placement(
-          image_id=image_id,
-          placement_id=identifier,
-          free_data=True,
-          write=self._write,
-        )
+        delete_image(image_id=image_id, write=self._write)
       self._release_image_base(identifier)
     for appearance, (_, image_id) in tuple(self._shared.items()):
       delete_image(image_id=image_id, write=self._write)
@@ -266,6 +249,13 @@ class FlowerRenderer:
     for image_id in self._planted:
       delete_image(image_id=image_id, write=self._write)
     self.forget()
+
+  def _delete(self, image_id: int, placement_id: int, shared_ids: set[int]) -> None:
+    """Take one placement down, and its image too unless other copies show it."""
+    if image_id in shared_ids:
+      delete_placement(image_id=image_id, placement_id=placement_id, write=self._write)
+    else:
+      delete_image(image_id=image_id, write=self._write)
 
   @property
   def _shared_ids(self) -> set[int]:

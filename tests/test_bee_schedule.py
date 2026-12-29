@@ -56,6 +56,16 @@ def test_moving_the_caret_starts_the_wait_over_with_a_new_length():
   assert not bee.visible
 
 
+def test_the_wait_pauses_while_there_is_no_flower_to_visit():
+  bee = settled()
+  for _ in range(round((bee.wait + 5) * 60)):
+    bee.update(1 / 60, None)
+  run(bee, 1.0)
+  assert not bee.visible
+  run(bee, bee.wait)
+  assert bee.visible
+
+
 def test_the_wait_starts_over_when_the_bee_leaves():
   bee = settled()
   run(bee, bee.wait + 0.1)

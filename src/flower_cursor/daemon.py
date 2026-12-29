@@ -26,12 +26,12 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TextIO
 
 from . import wire
 from .drawing import LocalDrawing, Recipe
 from .lifecycle import CursorCell
-from .shared import PROTOCOL
+from .shared import PROTOCOL, _private_directory
 
 if TYPE_CHECKING:
   from .layered import ArtworkCache
@@ -88,7 +88,10 @@ def _apply(drawing: LocalDrawing, events) -> None:
   for event in events:
     kind = event[0]
     if kind == "move":
-      drawing.move_to(CursorCell(int(event[1]), int(event[2])), float(event[3]), int(event[4]), int(event[5]))
+      _, row, column, cell_anchor, anchor_id, anchor_offset, scrolled = event
+      drawing.move_to(
+        CursorCell(int(row), int(column)), float(cell_anchor), int(anchor_id), int(anchor_offset), int(scrolled)
+      )
     elif kind == "screen":
       drawing.screen_reset()
     elif kind == "wither":
@@ -178,71 +181,132 @@ def _identity(path: Path) -> tuple[int, int] | None:
   return status.st_dev, status.st_ino
 
 
-def _listen(path: Path) -> tuple[socket.socket, tuple[int, int] | None]:
-  server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-  server.bind(str(path))
-  os.chmod(path, 0o600)
-  server.listen(16)
-  server.settimeout(1.0)
-  return server, _identity(path)
+class _Door:
+  """Where windows come in: the socket, and the lock on being the one behind it.
+
+  Both are files in a temporary directory, which something may clean out at
+  any time. `mend` puts back whatever is missing. It is claiming the lock
+  that decides: if another renderer has taken over in the meantime, this one
+  only finishes with the windows it has.
+  """
+
+  def __init__(self, directory: Path, tag: str) -> None:
+    self._directory = directory
+    self._lock_path = directory / f"{tag}.lock"
+    self._path = directory / f"{tag}.sock"
+    self._lock: TextIO | None = None
+    self._server: socket.socket | None = None
+    self._bound: tuple[int, int] | None = None
+
+  def claim(self, patience: float = 0.0) -> bool:
+    """Take the lock and listen, unless another renderer keeps the lock."""
+    deadline = time.monotonic() + patience
+    while True:
+      lock = open(self._lock_path, "a+")  # noqa: SIM115 - held for life
+      try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+      except BlockingIOError:
+        lock.close()
+        if time.monotonic() >= deadline:
+          return False
+        time.sleep(0.05)
+        continue
+      if self._holds(lock):
+        break
+      lock.close()  # Removed between the two calls: a lock on nothing.
+    lock.seek(0)
+    lock.truncate()
+    lock.write(f"{os.getpid()}\n")
+    lock.flush()
+    self._lock = lock
+    self._listen()
+    return True
+
+  def _holds(self, lock: TextIO) -> bool:
+    status = os.fstat(lock.fileno())
+    return _identity(self._lock_path) == (status.st_dev, status.st_ino)
+
+  def _listen(self) -> None:
+    self._stop_listening()
+    self._path.unlink(missing_ok=True)
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+      server.bind(str(self._path))
+      os.chmod(self._path, 0o600)
+      server.listen(16)
+      server.settimeout(1.0)
+    except OSError:
+      server.close()
+      raise
+    self._server, self._bound = server, _identity(self._path)
+
+  def _stop_listening(self) -> None:
+    if self._server is not None:
+      self._server.close()
+    self._server = self._bound = None
+
+  def answer(self) -> socket.socket | None:
+    """The next window to arrive, or None if none does within a second."""
+    if self._server is None:
+      time.sleep(1.0)
+      return None
+    try:
+      connection, _ = self._server.accept()
+    except TimeoutError:
+      return None
+    except OSError:
+      # Out of file descriptors, say. The windows already in keep theirs.
+      traceback.print_exc(file=sys.stderr)
+      time.sleep(1.0)
+      return None
+    connection.settimeout(None)
+    return connection
+
+  def mend(self) -> None:
+    """Put back the lock, the socket or the directory if they have gone."""
+    try:
+      if self._lock is None or not self._holds(self._lock):
+        self._stop_listening()
+        if self._lock is not None:
+          self._lock.close()
+          self._lock = None
+        if _private_directory(self._directory):
+          self.claim()
+      elif self._server is None or _identity(self._path) != self._bound:
+        self._listen()
+    except OSError:
+      traceback.print_exc(file=sys.stderr)  # Tried again in a second.
+
+  def close(self) -> None:
+    # Unlinked while the lock is still held, and only if it is this one's.
+    if self._server is not None and _identity(self._path) == self._bound:
+      self._path.unlink(missing_ok=True)
+    self._stop_listening()
+    if self._lock is not None:
+      self._lock.close()
 
 
 def serve(directory: Path, tag: str, *, idle_exit: float = IDLE_EXIT) -> int:
   """Listen until nobody has been connected for *idle_exit* seconds."""
-  lock = open(directory / f"{tag}.lock", "a+")  # noqa: SIM115 - held for life
+  door = _Door(directory, tag)
   # The holder may be a renderer on its way out that a window reached too
   # late, so wait for it briefly; one that is staying keeps the lock, and
   # this one leaves it to it.
-  deadline = time.monotonic() + LOCK_WAIT
-  while True:
-    try:
-      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-      break
-    except BlockingIOError:
-      if time.monotonic() >= deadline:
-        lock.close()
-        return 0
-      time.sleep(0.05)
-  lock.seek(0)
-  lock.truncate()
-  lock.write(f"{os.getpid()}\n")
-  lock.flush()
-  path = directory / f"{tag}.sock"
-  try:
-    path.unlink()
-  except FileNotFoundError:
-    pass
-  server, bound = _listen(path)
+  if not door.claim(LOCK_WAIT):
+    return 0
   shared = _Shared()
   try:
     while True:
-      try:
-        connection, _ = server.accept()
-      except TimeoutError:
-        if shared.idle_for() >= idle_exit:
-          return 0
-        if _identity(path) != bound:
-          # Something cleaned the socket out of the temporary
-          # directory; without it no new window can reach us, and
-          # the lock we hold keeps any other renderer from starting.
-          server.close()
-          try:
-            path.unlink()
-          except FileNotFoundError:
-            pass
-          server, bound = _listen(path)
-        continue
-      connection.settimeout(None)
-      threading.Thread(target=serve_window, args=(connection, shared), name="window", daemon=True).start()
+      connection = door.answer()
+      if connection is not None:
+        threading.Thread(target=serve_window, args=(connection, shared), name="window", daemon=True).start()
+      elif shared.idle_for() >= idle_exit:
+        return 0
+      else:
+        door.mend()
   finally:
-    # Unlinked while the lock is still held, so the socket that goes is ours.
-    try:
-      path.unlink()
-    except FileNotFoundError:
-      pass
-    server.close()
+    door.close()
     shared.mixer.close()
-    lock.close()
 
 
 def main(argv: list[str] | None = None) -> int:

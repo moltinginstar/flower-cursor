@@ -51,9 +51,14 @@ class OutputArbiter:
     self._listeners.append(listener)
 
   @property
-  def trail(self) -> tuple[int, int, bool]:
-    """Characters printed, cursor moves, and whether a character came last."""
-    return self._framer.printed, self._framer.moved, self._framer.after_character
+  def trail(self) -> tuple[int, int, bool, int, int]:
+    """What the child has written so far, as far as the cursor is concerned.
+
+    Characters printed, cursor moves, whether a character came last, lines
+    fed, and scrolls.
+    """
+    framer = self._framer
+    return framer.printed, framer.moved, framer.after_character, framer.feeds, framer.scrolls
 
   @property
   def can_write(self) -> bool:
@@ -126,15 +131,17 @@ class OutputArbiter:
   def finish_child(self) -> None:
     """Allow cleanup writes once the child has stopped producing output.
 
-    A child that died part-way through a sequence will never finish it, so
-    the dangling sequence is canceled with CAN (the abort the parser
-    already defines) rather than left for the terminal to misread.
+    A child that died part-way through a sequence or a character will never
+    finish it, so it is ended here rather than left for the terminal to
+    misread. CAN aborts anything but a string, which needs its terminator.
     """
     self._framer.reset_graphics_transfer()
     self._transfer_since = None
     if not self._framer.at_boundary:
-      cancel = b"\x18"
+      cancel = b"\x1b\\" if self._framer.in_string else b"\x18"
       self._framer.feed(cancel)
+      # The string may have been one piece of an upload.
+      self._framer.reset_graphics_transfer()
       self._write(cancel)
 
   def _dispatch(self, event: Event) -> None:

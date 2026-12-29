@@ -125,6 +125,6 @@ def test_real_observer_geometry_loss_cancels_and_deletes_existing_visitor():
   assert bee_ids
   assert settled_cutoff is not None
   after = output[cutoff:settled_cutoff]
-  deleted = {image_id.decode() for image_id in re.findall(rb"a=d,d=I,i=(\d+),p=2", after)}
+  deleted = {image_id.decode() for image_id in re.findall(rb"a=d,d=I,i=(\d+),q=2", after)}
   assert bee_ids.intersection(deleted)
   assert not pictures(output[settled_cutoff:], 2)

@@ -1,5 +1,6 @@
 """The shared renderer: one process drawing, and its audio, for many windows."""
 
+import errno
 import fcntl
 import os
 import pty
@@ -140,7 +141,7 @@ class Remote:
     self.state = {}
 
   def move_to(self, cell, cell_anchor=0.0) -> None:
-    self.events.append(["move", cell.row, cell.column, cell_anchor, self.anchor, 0])
+    self.events.append(["move", cell.row, cell.column, cell_anchor, self.anchor, 0, 0])
 
   def wither(self) -> None:
     self.events.append(["wither"])
@@ -328,6 +329,14 @@ def test_a_window_that_cannot_share_gets_a_renderer_that_leaves_with_it(tmp_path
   connection.close()
 
 
+def test_a_renderer_takes_nothing_from_the_directory_the_window_opened_in(monkeypatch, tmp_path):
+  (tmp_path / "json.py").write_text("raise SystemExit(9)\n")
+  monkeypatch.chdir(tmp_path)
+  accepted = shared.connect(RECIPE, directory=None, timeout=5)
+  assert accepted is not None
+  accepted[0].close()
+
+
 def test_two_real_windows_share_one_renderer_and_one_audio_device(tmp_path):
   directory = Path(tempfile.mkdtemp(prefix="fc-", dir="/tmp")) / "run"
   stub = tmp_path / "stub"
@@ -434,18 +443,66 @@ def test_a_renderer_that_cannot_start_is_given_up_on_at_once(monkeypatch):
     shutil.rmtree(directory)
 
 
-def test_a_renderer_whose_socket_is_cleaned_away_listens_again(monkeypatch, renderer):
-  # Only the running renderer may answer; a spawned one would outlive the test.
+@pytest.fixture
+def only_this_one(monkeypatch):
+  """Nothing but the test's own renderer may answer, or be started."""
   monkeypatch.setattr(shared, "_spawn", lambda directory, tag: None)
+  monkeypatch.setattr(shared, "_connect_private", lambda *_, **__: None)
+
+
+@pytest.mark.parametrize("missing", [("sock",), ("lock",), ("sock", "lock"), None])
+def test_a_renderer_whose_files_are_cleaned_away_puts_them_back(only_this_one, renderer, missing):
   staying = Remote(renderer)
-  (renderer / "test.sock").unlink()
+  if missing is None:
+    shutil.rmtree(renderer)
+  else:
+    for kind in missing:
+      (renderer / f"test.{kind}").unlink()
+  deadline = time.monotonic() + 5
+  while not all((renderer / f"test.{kind}").exists() for kind in ("sock", "lock")):
+    assert time.monotonic() < deadline
+    time.sleep(0.02)
+  assert renderer.stat().st_mode & 0o777 == 0o700
   Remote(renderer).close()
+  with open(renderer / "test.lock") as lock, pytest.raises(BlockingIOError):
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
   staying.close()
 
 
-def test_a_renderer_waits_for_one_that_is_leaving(monkeypatch):
-  # As above: only the one this test starts.
-  monkeypatch.setattr(shared, "_spawn", lambda directory, tag: None)
+def test_a_renderer_that_was_replaced_finishes_its_windows_and_leaves(only_this_one, renderer):
+  staying = Remote(renderer)
+  (renderer / "test.lock").unlink()
+  with open(renderer / "test.lock", "a+") as other:
+    fcntl.flock(other, fcntl.LOCK_EX)
+    (renderer / "test.sock").unlink()
+    (renderer / "test.sock").write_text("the other one's")
+    time.sleep(1.5)
+    staying.move_to(CursorCell(5, 10))
+    staying.tick(CursorCell(5, 10))
+    assert staying.state["shown"]
+    staying.close()
+    time.sleep(2.5)
+    assert (renderer / "test.sock").read_text() == "the other one's"
+
+
+def test_a_renderer_out_of_files_keeps_the_windows_it_has(only_this_one, renderer, monkeypatch):
+  staying = Remote(renderer)
+  accept, refusals = socket.socket.accept, []
+
+  def refuse(server):
+    if not refusals:
+      refusals.append(server)
+      raise OSError(errno.EMFILE, "too many open files")
+    return accept(server)
+
+  monkeypatch.setattr(socket.socket, "accept", refuse)
+  Remote(renderer).close()
+  assert refusals
+  staying.tick(CursorCell(5, 10))
+  staying.close()
+
+
+def test_a_renderer_waits_for_one_that_is_leaving(only_this_one):
   directory = Path(tempfile.mkdtemp(prefix="fc-", dir="/tmp"))
   try:
     with open(directory / "test.lock", "a+") as leaving:

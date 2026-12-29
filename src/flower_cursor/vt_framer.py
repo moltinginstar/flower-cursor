@@ -5,7 +5,9 @@ writes to. Injecting in the middle of any escape sequence (or between the
 bytes of a UTF-8 character) corrupts it, so the runtime needs to know when the
 stream is at a boundary. This is a framer, not an emulator: it recognizes where
 sequences begin and end, and leaves their meaning to Kitty. The state machine
-follows the DEC VT500-series parser described at https://vt100.net/emu/dec_ansi_parser.
+follows the DEC VT500-series parser described at https://vt100.net/emu/dec_ansi_parser,
+except where Kitty does not: it ends a control string only at BEL or `ESC \\`, and
+takes everything else, CAN and a lone ESC included, as part of the string.
 """
 
 from __future__ import annotations
@@ -20,11 +22,12 @@ _ESC = 0x1B
 _BEL = 0x07
 _CAN = 0x18
 _SUB = 0x1A
+_APC = 0x5F
 
 # Runs that change nothing about where the stream stands, taken in one step
 # rather than byte by byte: they are nearly all of what a program writes.
 _PRINTABLE = re.compile(rb"[\x20-\x7e]+")
-_STRING_BODY = re.compile(rb"[^\x07\x18\x1a\x1b]+")
+_STRING_BODY = re.compile(rb"[^\x07\x1b]+")
 
 # A control string's meaning lives in its opening bytes; only those are kept.
 _MAX_INSPECTED_PREFIX = 256
@@ -38,11 +41,6 @@ class _State(Enum):
   CSI_PARAM = auto()
   CSI_INTERMEDIATE = auto()
   CSI_IGNORE = auto()
-  DCS_ENTRY = auto()
-  DCS_PARAM = auto()
-  DCS_INTERMEDIATE = auto()
-  DCS_PASSTHROUGH = auto()
-  DCS_IGNORE = auto()
   STRING = auto()
 
 
@@ -118,6 +116,8 @@ _FOCUS_REPORTING_MODE = 1004
 # the last column of a line it has just filled.
 _MOVING_CSI = frozenset(b"ABCDEFGHILMZ`adefrsu")
 _MOVING_ESCAPES = frozenset(b"8DEMc")
+# What takes the cursor down a line or up one, scrolling if it is at the edge.
+_FEEDS = {0x44: 1, 0x45: 1, 0x4D: -1}  # ESC D, E and M: IND, NEL, RI
 _ORIGIN_MODE = 6
 # ED parameters that clear a screen region large enough for Kitty to drop the
 # extra cursors: the whole screen, the scrollback, and both together.
@@ -146,6 +146,8 @@ class VTFramer:
     self._private = 0
     self._intermediates = bytearray()
     self._string_escape = False
+    # The byte that opened the string being read.
+    self._string_kind = 0
     self._graphics_transfer = False
     # One sequence can carry several modes, and `_consume` reports one
     # event per byte; anything a sequence says beyond its first event waits
@@ -157,11 +159,20 @@ class VTFramer:
     self.printed = 0
     self.moved = 0
     self.after_character = False
+    # Lines fed, less those taken back, and explicit scrolls (SU and SD).
+    # Text that wraps at the bottom of the screen scrolls it uncounted.
+    self.feeds = 0
+    self.scrolls = 0
 
   @property
   def at_boundary(self) -> bool:
     """True when nothing would be split by writing bytes right now."""
     return self._state is _State.GROUND and not self._utf8_pending and not self._graphics_transfer
+
+  @property
+  def in_string(self) -> bool:
+    """True inside a control string, which only its terminator can end."""
+    return self._state is _State.STRING
 
   @property
   def in_graphics_transfer(self) -> bool:
@@ -189,7 +200,7 @@ class VTFramer:
       if self._state is _State.GROUND:
         if not self._utf8_pending:
           run = _PRINTABLE.match(data, index)
-      elif self._state in (_State.STRING, _State.DCS_PASSTHROUGH) and not self._string_escape:
+      elif self._state is _State.STRING and not self._string_escape:
         run = _STRING_BODY.match(data, index)
       if run is not None:
         if self._state is _State.GROUND:
@@ -219,13 +230,14 @@ class VTFramer:
     self.after_character = False
 
   def _consume(self, byte: int) -> Event | None:
-    # CAN and SUB abort whatever is in progress, from any state.
+    if self._state is _State.STRING:
+      return self._consume_string(byte)
+
+    # CAN and SUB abort whatever else is in progress.
     if byte in (_CAN, _SUB):
+      self._utf8_pending = 0
       self._enter_ground()
       return None
-
-    if self._state in (_State.STRING, _State.DCS_PASSTHROUGH):
-      return self._consume_string(byte)
 
     if byte == _ESC:
       self._begin_escape()
@@ -235,18 +247,8 @@ class VTFramer:
     return handler(self, byte)
 
   def _consume_string(self, byte: int) -> Event | None:
-    if self._string_escape:
-      self._string_escape = False
-      if byte == 0x5C:  # ST
-        return self._finish_string()
-      # A stray ESC abandons the string and starts a new sequence.
-      self._enter_ground()
-      self._begin_escape()
-      return None
-    if byte == _ESC:
-      self._string_escape = True
-      return None
-    if byte == _BEL:
+    escaped, self._string_escape = self._string_escape, byte == _ESC
+    if byte == _BEL or (escaped and byte == 0x5C):  # ESC \ is ST
       return self._finish_string()
     if len(self._collected) < _MAX_INSPECTED_PREFIX:
       self._collected.append(byte)
@@ -254,13 +256,18 @@ class VTFramer:
 
   def _ground(self, byte: int) -> Event | None:
     if self._utf8_pending:
-      self._utf8_pending -= 1
-      return None
+      if 0x80 <= byte < 0xC0:
+        self._utf8_pending -= 1
+        return None
+      # The character was cut short, and this byte is not part of it.
+      self._utf8_pending = 0
     if byte >= 0x80:
       self._utf8_pending = _utf8_continuation_count(byte)
       self._print(1)
     elif 0x08 <= byte <= 0x0D:  # BS, HT, LF, VT, FF, CR
       self._move()
+      if 0x0A <= byte <= 0x0C:
+        self.feeds += 1
     elif 0x20 <= byte < 0x7F:
       self._print(1)
     return None
@@ -268,9 +275,8 @@ class VTFramer:
   def _escape(self, byte: int) -> Event | None:
     if byte == 0x5B:  # [
       self._state = _State.CSI_ENTRY
-    elif byte == 0x50:  # P
-      self._state = _State.DCS_ENTRY
-    elif byte in (0x58, 0x5E, 0x5F, 0x5D):  # X, ^, _, ]
+    elif byte in (0x50, 0x58, 0x5D, 0x5E, _APC):  # P, X, ], ^, _
+      self._string_kind = byte
       self._state = _State.STRING
     elif 0x20 <= byte <= 0x2F:
       self._intermediates.append(byte)
@@ -279,6 +285,7 @@ class VTFramer:
       self._enter_ground()
       if byte in _MOVING_ESCAPES:
         self._move()
+      self.feeds += _FEEDS.get(byte, 0)
       if byte == 0x63:  # c: RIS
         # A reset restores every mode's default, and DECTCEM's default
         # is a visible caret. The caret's shape goes back to the default too,
@@ -336,50 +343,16 @@ class VTFramer:
       self._enter_ground()
     return None
 
-  def _dcs_entry(self, byte: int) -> Event | None:
-    if 0x3C <= byte <= 0x3F:
-      self._private = byte
-      self._state = _State.DCS_PARAM
-    elif 0x30 <= byte <= 0x3B:
-      self._state = _State.DCS_PARAM
-    elif 0x20 <= byte <= 0x2F:
-      self._state = _State.DCS_INTERMEDIATE
-    elif 0x40 <= byte <= 0x7E:
-      self._state = _State.DCS_PASSTHROUGH
-    return None
-
-  def _dcs_param(self, byte: int) -> Event | None:
-    if 0x30 <= byte <= 0x3B:
-      return None
-    if 0x3C <= byte <= 0x3F:
-      self._state = _State.DCS_IGNORE
-    elif 0x20 <= byte <= 0x2F:
-      self._state = _State.DCS_INTERMEDIATE
-    elif 0x40 <= byte <= 0x7E:
-      self._state = _State.DCS_PASSTHROUGH
-    return None
-
-  def _dcs_intermediate(self, byte: int) -> Event | None:
-    if 0x20 <= byte <= 0x2F:
-      return None
-    if 0x30 <= byte <= 0x3F:
-      self._state = _State.DCS_IGNORE
-    elif 0x40 <= byte <= 0x7E:
-      self._state = _State.DCS_PASSTHROUGH
-    return None
-
-  def _dcs_ignore(self, byte: int) -> Event | None:
-    # A DCS string still runs to its terminator even when ignored.
-    self._state = _State.DCS_PASSTHROUGH
-    return self._consume_string(byte)
-
   def _dispatch_csi(self, final: int) -> Event | None:
     parameters = bytes(self._collected)
     private = self._private
     intermediates = bytes(self._intermediates)
     self._enter_ground()
-    if final in _MOVING_CSI and not private and not intermediates:
-      self._move()
+    if not private and not intermediates:
+      if final in _MOVING_CSI:
+        self._move()
+      elif final in (0x53, 0x54):  # S, T
+        self.scrolls += 1
 
     if final in (0x68, 0x6C) and private == 0x3F:  # h / l with ?
       values = _numeric_parameters(parameters)
@@ -427,7 +400,7 @@ class VTFramer:
   def _finish_string(self) -> Event | None:
     content = bytes(self._collected)
     self._enter_ground()
-    if content.startswith(b"G"):
+    if self._string_kind == _APC and content.startswith(b"G"):
       self._update_graphics_transfer(content)
     return None
 
@@ -484,8 +457,4 @@ _HANDLERS: dict[_State, Callable[[VTFramer, int], Event | None]] = {
   _State.CSI_PARAM: VTFramer._csi_param,
   _State.CSI_INTERMEDIATE: VTFramer._csi_intermediate,
   _State.CSI_IGNORE: VTFramer._csi_ignore,
-  _State.DCS_ENTRY: VTFramer._dcs_entry,
-  _State.DCS_PARAM: VTFramer._dcs_param,
-  _State.DCS_INTERMEDIATE: VTFramer._dcs_intermediate,
-  _State.DCS_IGNORE: VTFramer._dcs_ignore,
 }

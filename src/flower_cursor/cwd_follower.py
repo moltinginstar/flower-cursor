@@ -20,6 +20,7 @@ from urllib.parse import unquote, urlsplit
 
 # OSC 7 ; <url> terminated by BEL or ST. Kitty accepts either terminator.
 _OSC7 = re.compile(rb"\x1b\]7;([^\x07\x1b]*)(?:\x07|\x1b\\)")
+_KITTY_SCHEME = "kitty-shell-cwd://"
 # An OSC 7 payload is a single path; nothing legitimate approaches this, and a
 # stream without a terminator must not grow the buffer without bound.
 _MAX_PENDING = 4096
@@ -50,19 +51,24 @@ def _path_from_url(raw: bytes) -> str | None:
     url = raw.decode("utf-8")
   except UnicodeDecodeError:
     return None
-  try:
-    parts = urlsplit(url)
-    hostname = parts.hostname
-  except ValueError:  # an address with a bracket left open, say
-    return None
-  if parts.scheme and parts.scheme != "file":
-    return None
+  if url.startswith(_KITTY_SCHEME):
+    # What Kitty's own shell integration sends: the path as it is, unescaped.
+    hostname, slash, path = url.removeprefix(_KITTY_SCHEME).partition("/")
+    path = slash + path
+  else:
+    try:
+      parts = urlsplit(url)
+      hostname = parts.hostname
+    except ValueError:  # an address with a bracket left open, say
+      return None
+    if parts.scheme and parts.scheme != "file":
+      return None
+    path = unquote(parts.path)
   # A hostname that is not ours means the shell is somewhere else entirely
   # (over ssh, say), and its path is meaningless here. Kitty makes the same
   # distinction with `child_is_remote`.
   if hostname and not _is_local(hostname):
     return None
-  path = unquote(parts.path)
   return path if path and "\0" not in path else None
 
 

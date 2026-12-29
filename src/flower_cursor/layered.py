@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import random
 import threading
@@ -93,6 +94,8 @@ class LayeredRuntime:
     self._species: dict[int, Species] = {}
     # Where in its cell each flower was planted, which it keeps for life.
     self._anchors: dict[int, float] = {}
+    # How often the text had scrolled when the caret was last on each flower.
+    self._scrolled: dict[int, int] = {}
     self._next_identifier = 1
     self.bee = (IdleBee if bee else NoBee)(bee_rng, interval=bee_interval)
     self._bee_identifier = 0
@@ -122,19 +125,34 @@ class LayeredRuntime:
   def _planted_at(self, flower: SheddingFlower, cell: CursorCell, cell_anchor: float) -> bool:
     return flower.flower.cell == cell and self._anchors[flower.flower.identifier] == cell_anchor
 
-  def move_to(self, cell: CursorCell, cell_anchor: float = 0.0) -> None:
+  def withering_at(self, cell: CursorCell, cell_anchor: float, scrolled: int) -> SheddingFlower | None:
+    """The flower the cursor left at this very spot, if it can still recover.
+
+    Once the text has scrolled, the flower is somewhere else, whatever the
+    cell it budded in is called.
+    """
+    for flower in self.flowers:
+      here = self._planted_at(flower, cell, cell_anchor) and self._scrolled[flower.flower.identifier] == scrolled
+      if here and not flower.flower.dead:
+        return flower
+    return None
+
+  def move_to(self, cell: CursorCell, cell_anchor: float = 0.0, scrolled: int = 0) -> None:
     """Stand the cursor in *cell*, *cell_anchor* of the way across it.
+
+    *scrolled* counts the times the text under it has scrolled so far.
 
     Crossing the cell is a move like any other, so a program picking another
     cursor shape where it stands (see `cursor_shape`) withers one flower and
     buds the next.
     """
     if self.active is not None and self._planted_at(self.active, cell, cell_anchor):
+      self._scrolled[self.active.flower.identifier] = scrolled
       return
     self.bee.move_to(cell, cell_anchor)
     if self.active is not None:
       self.active.begin_withering()
-    returning = next((f for f in self.flowers if self._planted_at(f, cell, cell_anchor) and not f.flower.dead), None)
+    returning = self.withering_at(cell, cell_anchor, scrolled)
     if returning is None:
       species = self.garden.bloom()
       returning = SheddingFlower(
@@ -145,16 +163,29 @@ class LayeredRuntime:
       )
       self._species[self._next_identifier] = species
       self._anchors[self._next_identifier] = cell_anchor
+      self._scrolled[self._next_identifier] = scrolled
       self._next_identifier += 1
       self.flowers.append(returning)
     else:
       returning.restore()
     self.active = returning
 
+  def wither_copy(self, visual: LayeredVisual) -> None:
+    """Take in a copy of the flower in *visual*, only to let it wither."""
+    flower = copy.deepcopy(visual.flower)
+    identifier = flower.flower.identifier
+    self._species[identifier] = self.garden.first if visual.species is None else visual.species
+    self._anchors[identifier] = visual.cell_anchor
+    self._scrolled[identifier] = 0
+    self._next_identifier = max(self._next_identifier, identifier + 1)
+    self.flowers.append(flower)
+    flower.begin_withering()
+
   def reset(self) -> None:
     self.flowers.clear()
     self._species.clear()
     self._anchors.clear()
+    self._scrolled.clear()
     self.active = None
     self.bee.reset()
     self._bee_flower = None
@@ -198,6 +229,7 @@ class LayeredRuntime:
       keep.add(self._bee_flower.flower.identifier)
     self._species = {k: v for k, v in self._species.items() if k in keep}
     self._anchors = {k: v for k, v in self._anchors.items() if k in keep}
+    self._scrolled = {k: v for k, v in self._scrolled.items() if k in keep}
     generation = self.bee.generation
     head = None
     if self.active is not None and self._viewport is not None:

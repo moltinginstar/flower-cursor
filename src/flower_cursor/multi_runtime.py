@@ -7,7 +7,8 @@ so the single-cursor path doesn't have to know about them.
 Beyond `independent_limit` simultaneous cursors the per-cursor runtimes are
 dropped and the primary flower is stamped at every cursor instead: identical
 copies, which is still a flower at every cursor rather than Kitty's own. When
-that flower withers with nothing taking its place, its copies wither with it.
+that flower withers with nothing taking its place, its copies wither with it,
+and when few enough cursors are left the copies wither on their own.
 
 An editor usually declares the caret's own cell along with the rest. That
 cursor keeps its place in the pairing but gets no flower here, because the
@@ -23,7 +24,7 @@ from pathlib import Path
 
 from .bee import NoBee
 from .garden import Garden
-from .layered import LayeredRuntime
+from .layered import LayeredRuntime, LayeredVisual
 from .lifecycle import CursorCell
 from .runtime import FlowerVisual
 from .settings import DEFAULT_UNIQUE_FLOWERS as DEFAULT_INDEPENDENT_LIMIT
@@ -32,7 +33,6 @@ from .settings import DEFAULT_UNIQUE_FLOWERS as DEFAULT_INDEPENDENT_LIMIT
 # over a few ticks rather than stalling one of them.
 _BUILDS_PER_TICK = 2
 _PRIMARY = 0
-_COPIES = -1
 _FIRST_SLOT = 1
 
 
@@ -46,6 +46,25 @@ class _Grown:
 
   slot: int
   runtime: LayeredRuntime
+
+
+@dataclass(frozen=True, slots=True)
+class _Copies:
+  """Which primary flower was copied, and the cell and anchor of each copy.
+
+  They are numbered under a slot of their own, from the first one to the last
+  petal of the withering, so they too keep their placements throughout.
+  """
+
+  slot: int
+  original: int
+  places: tuple[tuple[CursorCell, float], ...]
+
+  def of(self, flower: FlowerVisual) -> list[FlowerVisual]:
+    return [
+      replace(flower, identifier=index, cell=cell, appearance=(self.slot, self.original), cell_anchor=anchor)
+      for index, (cell, anchor) in enumerate(self.places)
+    ]
 
 
 def _distance(one: CursorCell, other: CursorCell) -> int:
@@ -121,8 +140,10 @@ class MultiCursorFlowers:
     self._next_slot = _FIRST_SLOT
     self._caret: CursorCell | None = None
     self._anchors: dict[CursorCell, float] = {}
-    # The primary flower last copied, and the cells and anchors of its copies.
-    self._copied: tuple[int, tuple[tuple[CursorCell, float], ...]] | None = None
+    self._copies: _Copies | None = None
+    # Copies no cursor needs any more, each lot withering as the one flower
+    # in the runtime it is with.
+    self._leaving: list[tuple[_Copies, LayeredRuntime]] = []
     self._identifiers: dict[tuple[int, int], int] = {}
     self._released: list[int] = []
     self._next_identifier = 1
@@ -145,11 +166,13 @@ class MultiCursorFlowers:
     self._grown.clear()
     self._retiring.clear()
     self._cells = ()
-    self._copied = None
+    self._copies = None
+    self._leaving.clear()
 
   @property
   def animating(self) -> bool:
-    return any(runtime.animating for runtime in (*self.runtimes, *(g.runtime for g in self._retiring)))
+    withering = (*(grown.runtime for grown in self._retiring), *(runtime for _, runtime in self._leaving))
+    return any(runtime.animating for runtime in (*self.runtimes, *withering))
 
   def begin_withering(self) -> None:
     """Wither every extra flower, keeping it drawn until it is gone."""
@@ -170,6 +193,9 @@ class MultiCursorFlowers:
     for grown in self._retiring:
       grown.runtime.update(duration)
     self._retiring = [grown for grown in self._retiring if grown.runtime.animating]
+    for _, runtime in self._leaving:
+      runtime.update(duration)
+    self._leaving = [(copies, runtime) for copies, runtime in self._leaving if runtime.animating]
 
   def update(
     self,
@@ -177,10 +203,12 @@ class MultiCursorFlowers:
     duration: float,
     caret: CursorCell | None = None,
     anchors: tuple[float, ...] = (),
+    scrolled: int = 0,
   ) -> None:
     """Serve *cells*, in screen order, leaving *caret*'s own to the primary.
 
-    *anchors* says where in its cell each of them stands, in the same order.
+    *anchors* says where in its cell each of them stands, in the same order,
+    and *scrolled* how often the text has scrolled so far.
     """
     self._anchors = dict(zip(cells, anchors, strict=False))
     self._advance_retiring(duration)
@@ -199,19 +227,33 @@ class MultiCursorFlowers:
         self._retire(grown)
         self._grown[index] = None
         continue
+      anchor = self._anchors.get(cell, 0.0)
       if grown is None:
-        if not builds:
-          continue
-        builds -= 1
-        grown = self._grown[index] = self._grow()
-      grown.runtime.move_to(cell, self._anchors.get(cell, 0.0))
+        grown = self._recover(cell, anchor, scrolled)
+        if grown is None:
+          if not builds:
+            continue
+          builds -= 1
+          grown = self._grow()
+        self._grown[index] = grown
+      grown.runtime.move_to(cell, anchor, scrolled)
       grown.runtime.update(duration)
+
+  def _recover(self, cell: CursorCell, anchor: float, scrolled: int) -> _Grown | None:
+    """Take back the runtime whose flower is still withering at this spot."""
+    for index, grown in enumerate(self._retiring):
+      if grown.runtime.withering_at(cell, anchor, scrolled) is not None:
+        return self._retiring.pop(index)
+    return None
 
   def _grow(self) -> _Grown:
     runtime = self._build(self._manifest) if self._garden is None else self._build(self._manifest, garden=self._garden)
     runtime.bee = NoBee()
+    return _Grown(self._take_slot(), runtime)
+
+  def _take_slot(self) -> int:
     slot, self._next_slot = self._next_slot, self._next_slot + 1
-    return _Grown(slot, runtime)
+    return slot
 
   def _follow(self, cells: tuple[CursorCell, ...]) -> None:
     """Carry each runtime over to where its own cursor went."""
@@ -237,17 +279,24 @@ class MultiCursorFlowers:
     live: set[tuple[int, int]] = set()
     visuals = [self._renumber(_PRIMARY, visual, live) for visual in primary]
     if stamp is not None:
-      places = tuple((cell, self._anchors.get(cell, 0.0)) for cell in self._extra)
-      self._copied = (stamp, places) if self.degraded else None
-    if self._copied is not None:
-      copied, places = self._copied
-      source = next((v for v in primary if v.identifier == copied), None)
-      if source is None:
-        self._copied = None
+      if self.degraded:
+        slot = self._take_slot() if self._copies is None else self._copies.slot
+        places = tuple((cell, self._anchors.get(cell, 0.0)) for cell in self._extra)
+        self._copies = _Copies(slot, stamp, places)
+      elif self._copies is not None:
+        self._let_go(self._copies, primary)
+        self._copies = None
+    if self._copies is not None:
+      original = next((v for v in primary if v.identifier == self._copies.original), None)
+      if original is None:
+        self._copies = None
       else:
-        for index, (cell, anchor) in enumerate(places):
-          copy = replace(source, identifier=index, cell=cell, appearance=copied, cell_anchor=anchor)
-          visuals.append(self._renumber(_COPIES, copy, live))
+        for visual in self._copies.of(original):
+          visuals.append(self._renumber(self._copies.slot, visual, live))
+    for copies, runtime in self._leaving:
+      for flower in runtime.visuals():
+        for visual in copies.of(flower):
+          visuals.append(self._renumber(copies.slot, visual, live))
     for grown in (*self._grown, *self._retiring):
       if grown is not None:
         for visual in grown.runtime.visuals():
@@ -255,6 +304,14 @@ class MultiCursorFlowers:
     for key in set(self._identifiers) - live:
       self._released.append(self._identifiers.pop(key))
     return tuple(visuals)
+
+  def _let_go(self, copies: _Copies, primary: tuple[FlowerVisual, ...]) -> None:
+    """Wither *copies* where they stand, whatever the primary does from here on."""
+    original = next((v for v in primary if v.identifier == copies.original), None)
+    if isinstance(original, LayeredVisual):
+      runtime = self._grow().runtime
+      runtime.wither_copy(original)
+      self._leaving.append((copies, runtime))
 
   def _renumber(self, slot: int, visual: FlowerVisual, live: set[tuple[int, int]]) -> FlowerVisual:
     key = (slot, visual.identifier)

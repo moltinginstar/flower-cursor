@@ -228,7 +228,8 @@ class IdleBee:
       self._step(dt, head)
 
   def _step(self, dt: float, head: tuple[float, float] | None) -> None:
-    if self.target is not None:
+    # Without a flower there is nothing to visit, so nothing to wait for yet.
+    if self.target is not None and head is not None:
       self.idle += dt
     viewport = self.viewport
     if viewport is None:

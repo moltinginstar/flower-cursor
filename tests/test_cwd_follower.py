@@ -63,3 +63,11 @@ def test_an_unterminated_report_cannot_grow_without_bound() -> None:
   for _ in range(64):
     assert follower.feed(b"\x1b]7;file://host/" + b"x" * 4096) is None
   assert len(follower._tail) <= 4096
+
+
+def test_the_scheme_kittys_own_integration_uses_is_taken_literally() -> None:
+  host = socket.gethostname()
+  follower = CwdFollower()
+  assert follower.feed(f"\x1b]7;kitty-shell-cwd://{host}/a b/100%25?#c\x07".encode()) == "/a b/100%25?#c"
+  assert follower.feed(b"\x1b]7;kitty-shell-cwd://some.other.machine/srv\x07") is None
+  assert follower.feed(f"\x1b]7;kitty-shell-cwd://{host}\x07".encode()) is None

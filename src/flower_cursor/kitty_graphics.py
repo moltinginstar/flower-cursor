@@ -128,21 +128,24 @@ def delete_placement(
   *,
   image_id: int,
   placement_id: int = 1,
-  free_data: bool = False,
   write: Callable[[bytes], object] | None = None,
 ) -> bytes:
-  """Delete one flower placement."""
+  """Delete one flower placement, keeping the image for its other placements."""
   _validate_id("image_id", image_id)
   _validate_id("placement_id", placement_id)
-  selector = "I" if free_data else "i"
-  command = _graphics_command(f"a=d,d={selector},i={image_id},p={placement_id},q=2")
+  command = _graphics_command(f"a=d,d=i,i={image_id},p={placement_id},q=2")
   if write is not None:
     write(command)
   return command
 
 
 def delete_image(*, image_id: int, write: Callable[[bytes], object] | None = None) -> bytes:
-  """Delete an image and every placement of it in one command."""
+  """Delete an image and every placement of it in one command.
+
+  It names no placement: Kitty then frees an image that has lost all of its
+  own, as one does when the anchor it hung on scrolled out of the scrollback.
+  Asked to free the image along with a placement that is gone, it keeps it.
+  """
   _validate_id("image_id", image_id)
   command = _graphics_command(f"a=d,d=I,i={image_id},q=2")
   if write is not None:

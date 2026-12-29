@@ -9,7 +9,7 @@ Flower Cursor turns Kitty's cursor into a little flower. It blooms wherever your
 
 ## Requirements
 
-- [Kitty](https://sw.kovidgoyal.net/kitty/) on macOS or Linux (tested with 0.49)
+- [Kitty](https://sw.kovidgoyal.net/kitty/) on macOS or Linux (tested with 0.51)
 - [uv](https://docs.astral.sh/uv/), to install it
 
 ## Installation
@@ -92,7 +92,7 @@ uv run flower-cursor -- nvim
 
 ## Caveats
 
-- Flower Cursor uses about 10–12% of a CPU core while a flower is on screen, on top of Kitty's own drawing. You can try lowering the frame rate (e.g., `--fps 30`) if that becomes an issue.
+- Flower Cursor uses about 7% of a CPU core at an idle prompt, and more while the cursor moves, on top of Kitty's own drawing. You can try lowering the frame rate (e.g., `--fps 30`) if that becomes an issue.
 - To draw the flower, Flower Cursor runs your shell inside a PTY and writes images into its output. I haven't seen this break anything, but if a program's output ever looks garbled, this is the likely cause.
 - Apps that draw their own cursor don't get a flower. However, Flower Cursor respects [DECTCEM](https://vt100.net/docs/vt510-rm/DECTCEM.html), so you never see two cursors. Most apps, including Neovim and Claude Code, use the terminal's cursor and get the flower.
 

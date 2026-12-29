@@ -75,7 +75,7 @@ def runtime_directory(environ=os.environ) -> Path | None:
   if chosen.lower() == OFF:
     return None
   if chosen:
-    return Path(chosen)
+    return Path(chosen).absolute()
   try:
     return Path(tempfile.gettempdir()) / f"flower-cursor-{os.getuid()}"
   except OSError:
@@ -94,12 +94,22 @@ def _private_directory(directory: Path) -> bool:
   )
 
 
+def _renderer_command(*arguments: str) -> list[str]:
+  """How to start a renderer that imports what this process does.
+
+  Never from the directory the window happens to be in, and not from the user's
+  PYTHONPATH either if this process was kept from it.
+  """
+  isolation = "-I" if sys.flags.isolated else "-P"
+  return [sys.executable, isolation, "-m", "flower_cursor.daemon", *arguments]
+
+
 def _spawn(directory: Path, tag: str) -> None:
   """Start a renderer detached from this window: its own session, no terminal."""
   log = open(directory / f"{tag}.log", "ab")  # noqa: SIM115 - handed to the child
   try:
     launcher = subprocess.Popen(
-      [sys.executable, "-m", "flower_cursor.daemon", str(directory), tag],
+      _renderer_command(str(directory), tag),
       stdin=subprocess.DEVNULL,
       stdout=subprocess.DEVNULL,
       stderr=log,
@@ -186,7 +196,7 @@ def _connect_private(recipe: Recipe, deadline: float) -> tuple[socket.socket, di
   try:
     with theirs:
       launcher = subprocess.Popen(
-        [sys.executable, "-m", "flower_cursor.daemon", "--fd", str(theirs.fileno())],
+        _renderer_command("--fd", str(theirs.fileno())),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

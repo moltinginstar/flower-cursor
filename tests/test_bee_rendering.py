@@ -276,7 +276,7 @@ def test_offscreen_or_missing_viewport_frees_owned_bee_image(scene, edge):
     viewport=None if edge == "missing" else VIEWPORT,
   )
   operations = [p for p, _ in commands(b"".join(writes))]
-  assert operations == [{"a": "d", "d": "I", "i": previous["i"], "p": str(visitor.identifier), "q": "2"}]
+  assert operations == [{"a": "d", "d": "I", "i": previous["i"], "q": "2"}]
   assert visitor.identifier not in renderer._image_bases
   renderer.clear()
   writes.clear()
@@ -376,6 +376,7 @@ def test_primary_only_bee_survives_independent_copies_transitions_with_unique_id
     extras.update(step, 0)
     # A transition leaves the flowers it dropped withering on screen; this
     # test counts what is settled, so let them finish going first.
+    extras.visuals(runtime.visuals(), stamp)
     extras.advance(1.5)
     for secondary in extras.runtimes:
       secondary.set_geometry(VIEWPORT, renderer.layout)

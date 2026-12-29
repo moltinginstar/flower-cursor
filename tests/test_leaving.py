@@ -132,6 +132,50 @@ def test_copies_wither_with_the_flower_they_copy() -> None:
   assert copies() == []
 
 
+def test_copies_wither_when_the_cursors_fit_again() -> None:
+  primary = bloomed(LayeredRuntime(MANIFEST))
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
+
+  def copies() -> list:
+    return [v for v in flowers.visuals(primary.visuals(), primary.active.flower.identifier) if v.appearance is not None]
+
+  flowers.update(cells(3), 1 / 60, caret=A)
+  before = copies()
+  flowers.update(cells(2), 1 / 60, caret=A)
+  leaving = copies()
+  # The same pictures in the same places, on their way out: the flower they
+  # were copied from blooms on.
+  assert [(c.identifier, c.cell, c.appearance) for c in leaving] == [
+    (c.identifier, c.cell, c.appearance) for c in before
+  ]
+  assert flowers.animating and primary.active.flower.active
+  bloom = leaving[0].pose.bloom
+  advance(flowers, 0.3)
+  assert copies()[0].pose.bloom < bloom
+  # Growing past the limit again meanwhile starts a new lot of copies.
+  flowers.update(cells(3), 1 / 60, caret=A)
+  both = [copy.identifier for copy in copies()]
+  assert len(both) == len(set(both)) == 6
+  flowers.update(cells(2), 1 / 60, caret=A)
+  copies()
+  advance(flowers, GONE)
+  assert copies() == []
+
+
+def test_a_flower_recovers_only_where_it_still_stands() -> None:
+  runtime = bloomed(LayeredRuntime(MANIFEST))
+  first = runtime.active
+  runtime.move_to(CursorCell(5, 0))
+  runtime.move_to(A)
+  assert runtime.active is first
+  # Still under the caret when the text scrolls: it goes on being the caret's.
+  runtime.move_to(A, scrolled=1)
+  assert runtime.active is first
+  runtime.move_to(CursorCell(5, 0), scrolled=1)
+  runtime.move_to(A, scrolled=2)
+  assert runtime.active is not first and not first.flower.active
+
+
 def test_a_screen_reset_takes_withering_copies_with_it() -> None:
   primary = bloomed(LayeredRuntime(MANIFEST))
   flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)

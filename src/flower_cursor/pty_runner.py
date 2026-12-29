@@ -22,7 +22,7 @@ import time
 import tty
 from collections import deque
 from collections.abc import Callable, Sequence
-from typing import Protocol
+from typing import NoReturn, Protocol
 
 from .byte_queue import ByteQueue
 from .cursor_report import CursorReportParser
@@ -78,23 +78,25 @@ class Companion(Protocol):
     """The terminal is between sequences, so anything may be written to it."""
 
 
-def _sync_window_size(master_fd: int, stdin_fd: int) -> None:
-  """Copy the window size to the child, pixel dimensions included.
+def _window_size(terminal_fd: int) -> bytes | None:
+  """The window's size, pixel dimensions included.
 
   `termios.tcgetwinsize` reports only rows and columns. Dropping ws_xpixel
   and ws_ypixel leaves the child believing the terminal cannot report pixel
   geometry, which is how a child learns its cell size; without it `icat` and
   every other image-capable program refuses to draw.
-
-  A size we cannot read is not worth dying over: stdin is a pipe under a
-  test harness or a `<<<` redirect, and the child then keeps the PTY's own
-  default size rather than losing its window.
   """
   try:
-    size = fcntl.ioctl(stdin_fd, termios.TIOCGWINSZ, _WINSIZE_ZERO)
-    fcntl.ioctl(master_fd, termios.TIOCSWINSZ, size)
+    return fcntl.ioctl(terminal_fd, termios.TIOCGWINSZ, _WINSIZE_ZERO)
   except OSError:
-    return
+    return None
+
+
+def _set_window_size(terminal_fd: int, size: bytes | None) -> None:
+  """A size we could not read, or set, is not worth losing the window over."""
+  if size is not None:
+    with contextlib.suppress(OSError):
+      fcntl.ioctl(terminal_fd, termios.TIOCSWINSZ, size)
 
 
 def _terminate_child(child_pid: int) -> None:
@@ -102,6 +104,32 @@ def _terminate_child(child_pid: int) -> None:
     os.killpg(child_pid, signal.SIGHUP)
   except ProcessLookupError, PermissionError:
     pass
+
+
+def _run_child(command: Sequence[str], window_size: bytes | None) -> NoReturn:
+  """Become *command*, in a terminal that is ready for it.
+
+  The size is set here because a quick program can ask for it before the parent
+  has had a turn. Python ignores two signals, and what is ignored stays ignored
+  across an exec: `yes | head` would then end in an error message.
+  """
+  # A failure must not fall through into the parent's loop, where a second
+  # process would pass bytes for a terminal it does not own.
+  try:
+    _set_window_size(0, window_size)
+    for number in (signal.SIGPIPE, signal.SIGXFSZ):
+      signal.signal(number, signal.SIG_DFL)
+    os.execvp(command[0], list(command))
+  except Exception as error:  # noqa: BLE001
+    print(f"flower-cursor: cannot run {command[0]}: {error}", file=sys.stderr)
+  finally:
+    os._exit(127)
+
+
+def _exit_code(status: int) -> int:
+  """The status a shell would report: 128 and the signal's number if one ended it."""
+  code = os.waitstatus_to_exitcode(status)
+  return code if code >= 0 else 128 - code
 
 
 def _open_terminal(stdout_fd: int) -> tuple[int, int]:
@@ -240,20 +268,24 @@ def run(
     raise OSError("flower-cursor: needs a TTY on stdin and stdout")
   old_terminal = termios.tcgetattr(stdin_fd)
 
-  child_pid, master_fd = pty.fork()
-  if child_pid == 0:
-    # A failed exec must not fall through into the parent's loop, which is
-    # what a bare execvp would do: the forked child would go on to pass bytes
-    # for a terminal it does not own.
+  # Whatever can fail comes before the fork, while there is no child to lose.
+  # Read now: in the child, stdin is already the new terminal.
+  window_size = _window_size(stdin_fd)
+  terminal_fd, write_size = _open_terminal(stdout_fd)
+  try:
+    signals = _Signals()
     try:
-      os.execvp(command[0], list(command))
-    except OSError as error:
-      print(f"flower-cursor: cannot run {command[0]}: {error}", file=sys.stderr)
-    os._exit(127)
+      child_pid, master_fd = pty.fork()
+    except OSError:
+      signals.close()
+      raise
+  except OSError:
+    os.close(terminal_fd)
+    raise
+  if child_pid == 0:
+    _run_child(command, window_size)
 
   os.set_blocking(master_fd, False)
-  terminal_fd, write_size = _open_terminal(stdout_fd)
-  signals = _Signals()
   outgoing = ByteQueue() if outgoing is None else outgoing
   incoming = ByteQueue()
   output_arbiter = output_arbiter or OutputArbiter(outgoing.append)
@@ -336,21 +368,25 @@ def run(
       focus_hold = time.monotonic() + _FOCUS_HOLD if focus_filter.has_pending else None
       if not data:
         return
-    passthrough, reports = parser.feed(data)
+    pieces = parser.feed(data)
     # Kitty sends keys only to the focused window, so typing
     # answers what its focus reports have not yet said.
-    if focus_filter is not None and is_typing(passthrough) and focus_filter.typed():
+    typed = b"".join(piece for piece in pieces if isinstance(piece, bytes))
+    if focus_filter is not None and is_typing(typed) and focus_filter.typed():
       focus_moved(True)
     report_hold = time.monotonic() + _FOCUS_HOLD if parser.has_pending else None
-    if stdin_filter is not None:
-      passthrough = attempt(stdin_filter, passthrough, otherwise=passthrough)
-    to_child(passthrough)
-    for report in reports:
+    # The child's own reports stay where they were among the keys.
+    ready = bytearray()
+    for piece in pieces:
+      if isinstance(piece, bytes):
+        ready += piece if stdin_filter is None else attempt(stdin_filter, piece, otherwise=piece)
+        continue
       question = questions.popleft() if questions else None
       if question is None:
-        to_child(report.raw)
+        ready += piece.raw
       elif on_cursor is not None:
-        attempt(on_cursor, report.cell, question[0])
+        attempt(on_cursor, piece.cell, question[0])
+    to_child(bytes(ready))
 
   def from_child() -> None:
     """Pass on what the child has written, up to a turn's worth."""
@@ -395,7 +431,7 @@ def run(
     tty.setraw(stdin_fd, termios.TCSADRAIN)
     if focus_filter is not None:
       output_arbiter.write(FOCUS_ENABLE)
-    _sync_window_size(master_fd, stdin_fd)
+    _set_window_size(master_fd, _window_size(stdin_fd))
     if companion is not None:
       attempt(companion.start)
     while True:
@@ -442,7 +478,7 @@ def run(
           _terminate_child(child_pid)
           if exit_status is None:
             _, exit_status = os.waitpid(child_pid, 0)
-          return os.waitstatus_to_exitcode(exit_status)
+          return _exit_code(exit_status)
         from_terminal(data)
       if master_fd in readable:
         from_child()
@@ -458,11 +494,11 @@ def run(
             break
           from_child()
           _drain(outgoing, terminal_fd, write_size)
-        return os.waitstatus_to_exitcode(exit_status)
+        return _exit_code(exit_status)
 
       if signals.resized:
         signals.resized = False
-        _sync_window_size(master_fd, stdin_fd)
+        _set_window_size(master_fd, _window_size(stdin_fd))
         asking = True
       now = time.monotonic()
       output_arbiter.poll(now)
@@ -499,19 +535,22 @@ def run(
       if outgoing:
         outgoing.send(terminal_fd, write_size)
   finally:
-    output_arbiter.finish_child()
-    _terminate_child(child_pid)
-    if exit_status is None:
-      try:
-        os.waitpid(child_pid, 0)
-      except ChildProcessError:
-        pass
-    if on_close is not None:
-      attempt(on_close)
-    if focus_filter is not None:
-      output_arbiter.write(FOCUS_DISABLE)
-    _drain(outgoing, terminal_fd, write_size)
-    signals.close()
-    os.close(terminal_fd)
-    os.close(master_fd)
-    termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_terminal)
+    # Whatever goes wrong on the way out, the terminal is given back as it was.
+    try:
+      attempt(output_arbiter.finish_child)
+      _terminate_child(child_pid)
+      if exit_status is None:
+        with contextlib.suppress(ChildProcessError):
+          os.waitpid(child_pid, 0)
+      if on_close is not None:
+        attempt(on_close)
+      if focus_filter is not None:
+        attempt(output_arbiter.write, FOCUS_DISABLE)
+      attempt(_drain, outgoing, terminal_fd, write_size)
+      signals.close()
+      os.close(terminal_fd)
+      os.close(master_fd)
+    finally:
+      # There is nothing to give back when the window itself has gone.
+      with contextlib.suppress(termios.error):
+        termios.tcsetattr(stdin_fd, termios.TCSAFLUSH, old_terminal)

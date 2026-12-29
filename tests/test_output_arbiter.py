@@ -168,15 +168,26 @@ def test_an_incomplete_sequence_has_no_recovery_deadline() -> None:
   assert not arbiter.can_write
 
 
-def test_finish_child_cancels_a_sequence_the_child_never_completed() -> None:
+@pytest.mark.parametrize(
+  ("unfinished", "ending"),
+  [
+    (b"\x1b[31", b"\x18"),
+    (b"\xe2\x82", b"\x18"),
+    (b"\x1b]0;title", b"\x1b\\"),
+    (b"\x1b]0;title\x1b", b"\x1b\\"),
+    (b"\x1b_Gi=1,m=1;AAAA", b"\x1b\\"),
+  ],
+)
+def test_finish_child_ends_what_the_child_never_completed(unfinished: bytes, ending: bytes) -> None:
   writes: list[bytes] = []
   arbiter = OutputArbiter(writes.append)
-  arbiter.feed_child(b"\x1b[31")
+  arbiter.feed_child(unfinished)
 
   arbiter.finish_child()
 
-  assert writes == [b"\x1b[31", b"\x18"]
+  assert writes == [unfinished, ending]
   assert arbiter.can_write
+  arbiter.write(b"after")
 
 
 def test_finish_child_writes_nothing_when_the_stream_is_already_clean() -> None:

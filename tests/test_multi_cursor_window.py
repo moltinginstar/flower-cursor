@@ -177,6 +177,25 @@ def test_an_answer_from_before_the_screen_was_wiped_is_not_used(window) -> None:
   assert window.current_cell is None
 
 
+def test_a_scroll_is_counted_and_a_line_down_is_not(window) -> None:
+  def scrolls(data: bytes, cell: CursorCell) -> int:
+    window.child_writes(data)
+    window.answer(cell)
+    window.frame()
+    return window.moved[5]
+
+  start = scrolls(b"", CursorCell(5, 0))
+  # What nvim sends for `j` and `k`, and any program for a line in mid-screen.
+  assert scrolls(b"\n", CursorCell(6, 0)) == start
+  assert scrolls(b"\x1bM", CursorCell(5, 0)) == start
+  assert scrolls(b"\x1b[24;1H", CursorCell(23, 0)) == start
+  # Output that ends with the prompt where it was before, at the bottom.
+  assert scrolls(b"\r\nout\r\n$ ", CursorCell(23, 2)) == start + 1
+  assert scrolls(b"\x1b[3S", CursorCell(23, 2)) == start + 2
+  assert scrolls(b"\x1b[H", CursorCell(0, 0)) == start + 2
+  assert scrolls(b"\x1bM", CursorCell(0, 0)) == start + 3
+
+
 def test_a_filled_last_column_is_told_from_the_line_below(window) -> None:
   # Kitty says the start of the next line; the anchor went one past the end.
   window.answer(CursorCell(3, 78))

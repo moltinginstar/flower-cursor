@@ -2,11 +2,15 @@ import fcntl
 import os
 import pty
 import select
+import signal
 import struct
 import subprocess
 import sys
 import termios
 import time
+from typing import Self
+
+import pytest
 
 from flower_cursor.kitty_graphics import Hang, transmit_png
 
@@ -548,3 +552,205 @@ def test_typing_during_the_grace_keeps_the_window_drawing() -> None:
 def test_typing_after_the_grace_brings_the_window_back() -> None:
   stderr, _, _ = _run_with_grace([(0.7, b"x")])
   assert stderr.splitlines() == [b"FOCUS False", b"FOCUS True"], stderr
+
+
+class _Window:
+  """A runner in a terminal whose other side this test plays."""
+
+  def __init__(self, command: list[str], options: str = "", *, before: str = "", after: str = "") -> None:
+    code = (
+      "import sys\nfrom flower_cursor.pty_runner import run\n"
+      f"{before}\nstatus = run({command!r}, {options})\n{after}\nraise SystemExit(status)\n"
+    )
+    self.master, self.slave = pty.openpty()
+    fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 37, 111, 999, 777))
+    self.modes = termios.tcgetattr(self.slave)
+    self.output = bytearray()
+    self.errors = b""
+    self.process = subprocess.Popen(
+      [sys.executable, "-c", code], stdin=self.slave, stdout=self.slave, stderr=subprocess.PIPE
+    )
+
+  def __enter__(self) -> Self:
+    return self
+
+  def __exit__(self, *_: object) -> None:
+    if self.process.poll() is None:
+      self.process.kill()
+      self.process.wait(timeout=5)
+    self.process.stderr.close()
+    for fd in (self.master, self.slave):
+      if fd >= 0:
+        os.close(fd)
+
+  def _take(self, timeout: float) -> bool:
+    if not select.select([self.master], [], [], timeout)[0]:
+      return False
+    self.output += os.read(self.master, 65536)
+    return True
+
+  def wait_for(self, expected: bytes) -> None:
+    deadline = time.monotonic() + 10
+    while expected not in self.output:
+      assert time.monotonic() < deadline, bytes(self.output[-500:])
+      self._take(0.05)
+
+  def finish(self) -> int:
+    """Read to the end, and check the terminal was given back."""
+    deadline = time.monotonic() + 10
+    while self.process.poll() is None:
+      assert time.monotonic() < deadline, bytes(self.output[-500:])
+      self._take(0.05)
+    while self._take(0):
+      pass
+    self.errors = self.process.stderr.read()
+    assert termios.tcgetattr(self.slave) == self.modes
+    return self.process.returncode
+
+
+_QUIET = "wants_cursor=lambda: False"
+
+
+def _sh(script: str) -> list[str]:
+  return ["/bin/sh", "-c", script]
+
+
+@pytest.mark.parametrize(("script", "status"), [("exit 0", 0), ("exit 3", 3), ("kill -TERM $$", 143)])
+def test_the_exit_status_is_what_a_shell_would_report(script: str, status: int) -> None:
+  with _Window(_sh(script)) as window:
+    assert window.finish() == status
+    assert window.errors == b""
+
+
+def test_a_command_that_cannot_run_is_reported() -> None:
+  with _Window(["/no/such/shell"], _QUIET) as window:
+    assert window.finish() == 127
+    assert b"cannot run /no/such/shell" in window.output
+
+
+@pytest.mark.parametrize("unfinished", [r"\303", r"\033[31", r"\033]0;title", r"\033_Gi=1,m=1;AAAA"])
+def test_a_child_that_ends_part_way_through_something_ends_cleanly(unfinished: str) -> None:
+  with _Window(_sh(f"printf '{unfinished}'")) as window:
+    assert window.finish() == 0
+    assert window.errors == b""
+
+
+@pytest.mark.parametrize("where", ["leave", "OutputArbiter.finish_child"])
+def test_a_failure_on_the_way_out_still_gives_the_terminal_back(where: str) -> None:
+  broken = f"""
+from flower_cursor.output_arbiter import OutputArbiter
+def leave(): pass
+def fail(*_): raise ValueError("leaving")
+{where} = fail
+"""
+  with _Window(_sh("exit 5"), "on_close=leave", before=broken) as window:
+    assert window.finish() == 5
+
+
+def test_the_first_thing_a_program_asks_is_answered_with_the_windows_size() -> None:
+  # The parent sets the size too, but a quick program can be ahead of it.
+  slow = "import time, tty\nraw = tty.setraw\ntty.setraw = lambda *a: (time.sleep(0.3), raw(*a))"
+  with _Window(_sh("stty size"), _QUIET, before=slow) as window:
+    assert window.finish() == 0
+    assert b"37 111" in window.output
+
+
+def test_a_resize_reaches_the_child() -> None:
+  script = "trap 'stty size; exit 0' WINCH; echo READY; while :; do sleep 0.05; done"
+  with _Window(_sh(script), _QUIET) as window:
+    window.wait_for(b"READY")
+    fcntl.ioctl(window.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 50, 0, 0))
+    window.process.send_signal(signal.SIGWINCH)
+    assert window.finish() == 0
+    assert b"20 50" in window.output
+
+
+def test_signals_python_ignores_are_not_ignored_in_the_child() -> None:
+  with _Window(_sh("yes | head -1; echo done"), _QUIET) as window:
+    assert window.finish() == 0
+    assert window.output == b"y\r\ndone\r\n"
+
+
+def test_the_last_of_the_output_arrives_however_slowly_it_is_read() -> None:
+  with _Window(_sh("seq 1 30000"), _QUIET) as window:
+    time.sleep(0.5)
+    assert window.finish() == 0
+    assert window.output.split() == [str(number).encode() for number in range(1, 30001)]
+
+
+def test_what_is_written_just_before_the_exit_is_not_lost() -> None:
+  # The wrapper has read all there was, and by the time it asks whether the
+  # child is still there, the child has written more and gone. (macOS keeps it
+  # until that has been read; Linux does not.)
+  slow = "import os, time\nwait = os.waitpid\nos.waitpid = lambda *a: (time.sleep(0.3), wait(*a))[1]"
+  with _Window(_sh("echo first; sleep 0.1; echo last"), _QUIET, before=slow) as window:
+    assert window.finish() == 0
+    assert window.output == b"first\r\nlast\r\n"
+
+
+def test_a_terminal_that_is_not_reading_holds_the_child_back() -> None:
+  before = """
+from flower_cursor.byte_queue import ByteQueue
+outgoing = ByteQueue()
+peak = 0
+def on_output(data):
+  global peak
+  peak = max(peak, len(outgoing))
+"""
+  options = f"{_QUIET}, outgoing=outgoing, on_output=on_output"
+  with _Window(_sh("yes | head -c 3000000"), options, before=before, after="print(peak, file=sys.stderr)") as window:
+    time.sleep(0.7)
+    assert window.finish() == 0
+    assert window.output.count(b"y") == 1500000
+    assert 1 << 17 < int(window.errors) < 1 << 19
+
+
+def test_an_interrupt_is_not_stuck_behind_a_paste_nobody_reads() -> None:
+  script = "trap 'exit 7' INT; stty -echo; echo READY; while :; do sleep 0.05; done"
+  with _Window(_sh(script), _QUIET) as window:
+    window.wait_for(b"READY")
+    os.write(window.master, b"x\n" * 400)
+    for _ in range(50):
+      os.write(window.master, b"x\n" * 400)
+      time.sleep(0.002)
+    time.sleep(0.2)
+    os.write(window.master, b"\x03")
+    assert window.finish() == 7
+
+
+def test_keys_and_the_childs_own_cursor_report_arrive_in_order() -> None:
+  child = (
+    "import os, tty; tty.setraw(0); os.write(1, b'\\x1b[?6n'); data = b''\n"
+    "while not data.endswith(b'z'): data += os.read(0, 99)\n"
+    "os.write(1, repr(data).encode())"
+  )
+  with _Window([sys.executable, "-c", child], _QUIET) as window:
+    window.wait_for(_OUR_QUERY)
+    os.write(window.master, b"ab\x1b[?5;7Rcd\x1b[?9;9Rz")
+    assert window.finish() == 0
+    assert repr(b"ab\x1b[?5;7Rcd\x1b[?9;9Rz").encode() in window.output
+
+
+_FOCUS = "focus_filter=FocusFilter(), " + _QUIET
+_FOCUS_IMPORT = "from flower_cursor.focus import FocusFilter"
+
+
+def test_focus_reporting_is_kept_on_for_us_and_off_afterwards() -> None:
+  with _Window(_sh("printf '\\033[?1004l'; sleep 0.3; echo LAST"), _FOCUS, before=_FOCUS_IMPORT) as window:
+    assert window.finish() == 0
+    assert window.output.startswith(b"\x1b[?1004h")
+    _, after = window.output.split(b"\x1b[?1004l", 1)
+    assert after == b"\x1b[?1004hLAST\r\n\x1b[?1004l"
+
+
+def test_closing_the_window_hangs_up_on_the_child(tmp_path) -> None:
+  told = tmp_path / "told"
+  script = f"trap 'echo yes > \"{told}\"; exit 0' HUP; echo READY; while :; do sleep 0.05; done"
+  with _Window(_sh(script), _QUIET) as window:
+    window.wait_for(b"READY")
+    os.close(window.slave)
+    os.close(window.master)
+    window.master = window.slave = -1
+    window.process.wait(timeout=10)
+    assert told.read_text() == "yes\n"
+    assert b"Traceback" not in window.process.stderr.read()

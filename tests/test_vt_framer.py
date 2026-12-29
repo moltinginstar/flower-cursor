@@ -132,13 +132,34 @@ def test_cancel_aborts_a_sequence_in_progress() -> None:
   assert framer.at_boundary
 
 
-def test_stray_escape_inside_a_string_starts_a_new_sequence() -> None:
+@pytest.mark.parametrize("opening", [b"\x1b]0;title", b"\x1bPq", b"\x1bP", b"\x1b_Ga=q;", b"\x1b^", b"\x1bX"])
+@pytest.mark.parametrize("inside", [b"\x1b[m", b"\x18", b"\x1a", b"\x1b", b"\x1b\x1b"])
+@pytest.mark.parametrize("ending", [b"\x07", b"\x1b\\"])
+def test_only_its_terminator_ends_a_string(opening: bytes, inside: bytes, ending: bytes) -> None:
+  """Kitty reads on past anything else, so what we wrote there would be lost."""
   framer = VTFramer()
-  framer.feed(b"\x1b]0;title\x1b[")
-
-  assert not framer.at_boundary
-  framer.feed(b"m")
+  for byte in opening + inside:
+    framer.feed(bytes([byte]))
+    assert not framer.at_boundary
+  assert framer.in_string
+  framer.feed(ending)
   assert framer.at_boundary
+
+
+def test_only_an_apc_string_is_an_image_command() -> None:
+  framer = VTFramer()
+  framer.feed(b"\x1b]Gm=1;\x07\x1bPGm=1;\x1b\\")
+  assert framer.at_boundary
+  framer.feed(b"\x1b_Gm=1;\x1b\\")
+  assert not framer.at_boundary
+
+
+@pytest.mark.parametrize("after", [b"\r\n", b"a\r\n", b"\x18\n", b"\x1b[m\n"])
+def test_a_character_cut_short_does_not_swallow_what_follows(after: bytes) -> None:
+  framer = VTFramer()
+  framer.feed(b"caf\xe9" + after)
+  assert framer.at_boundary
+  assert framer.feeds == 1
 
 
 def test_a_slow_transfer_is_never_truncated_by_time() -> None:
@@ -206,3 +227,21 @@ def test_cursor_visibility_requests_are_reported() -> None:
     CursorVisibility(visible=True),
     CursorStyle(0),
   ]
+
+
+@pytest.mark.parametrize(
+  ("sent", "feeds", "scrolls"),
+  [
+    (b"a\nb\x0b\x0c", 3, 0),
+    (b"\x1bD\x1bE\x1bM", 1, 0),
+    (b"\x1b[2S\x1b[T", 0, 2),
+    # Neither moves the text: a private mode's `S`, and inserted lines.
+    (b"\x1b[?2;1S\x1b[L\x1b[M", 0, 0),
+    # Inside a string, a line feed is text.
+    (b"\x1b]0;a\nb\x07", 0, 0),
+  ],
+)
+def test_line_feeds_and_scrolls_are_counted(sent: bytes, feeds: int, scrolls: int) -> None:
+  framer = VTFramer()
+  framer.feed(sent)
+  assert (framer.feeds, framer.scrolls) == (feeds, scrolls)
