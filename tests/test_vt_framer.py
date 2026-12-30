@@ -245,3 +245,10 @@ def test_line_feeds_and_scrolls_are_counted(sent: bytes, feeds: int, scrolls: in
   framer = VTFramer()
   framer.feed(sent)
   assert (framer.feeds, framer.scrolls) == (feeds, scrolls)
+
+
+@pytest.mark.parametrize(("points", "reported"), [(127, True), (128, False)])
+def test_a_sequence_with_more_parameters_than_kitty_takes_is_ignored(points: int, reported: bool) -> None:
+  # The shape and the coordinate type, then two parameters for every point.
+  events = _events(b"\x1b[>2;2" + b":1:1" * points + b" q")
+  assert bool(events) is reported

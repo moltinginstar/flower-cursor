@@ -32,6 +32,9 @@ _STRING_BODY = re.compile(rb"[^\x07\x1b]+")
 # A control string's meaning lives in its opening bytes; only those are kept.
 _MAX_INSPECTED_PREFIX = 256
 
+# Kitty ignores a CSI sequence with more parameters than this (`vt-parser.c`).
+_MAX_CSI_PARAMETERS = 256
+
 
 class _State(Enum):
   GROUND = auto()
@@ -348,6 +351,8 @@ class VTFramer:
     private = self._private
     intermediates = bytes(self._intermediates)
     self._enter_ground()
+    if parameters.count(b";") + parameters.count(b":") >= _MAX_CSI_PARAMETERS:
+      return None
     if not private and not intermediates:
       if final in _MOVING_CSI:
         self._move()
