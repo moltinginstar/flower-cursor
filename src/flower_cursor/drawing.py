@@ -127,9 +127,13 @@ class LocalDrawing:
     *scrolled* counts the times the text has scrolled, taking with it every
     flower that is not under a cursor.
     """
+    self.anchor_at(cell, anchor_id, anchor_offset, scrolled)
+    self.runtime.move_to(cell, cell_anchor, scrolled)
+
+  def anchor_at(self, cell: CursorCell, anchor_id: int, anchor_offset: int = 0, scrolled: int = 0) -> None:
+    """The same, for a caret that is hidden: only the other cursors' flowers hang there."""
     self._scrolled = scrolled
     self.renderer.anchor(anchor_id, CursorCell(cell.row, cell.column + anchor_offset))
-    self.runtime.move_to(cell, cell_anchor, scrolled)
 
   def screen_reset(self) -> None:
     """The child erased or switched the screen; the flowers on it are gone."""
@@ -139,10 +143,14 @@ class LocalDrawing:
 
   def wither(self) -> None:
     """Leave the way flowers leave: the bee goes quiet and everything wilts."""
+    self.caret_gone()
+    self.flowers.begin_withering()
+
+  def caret_gone(self) -> None:
+    """The child hid the caret: its flower and the bee leave, and the others stay."""
     if self.buzz is not None:
       self.buzz.mute()
     self.runtime.begin_withering()
-    self.flowers.begin_withering()
 
   def tick(
     self,
@@ -152,10 +160,13 @@ class LocalDrawing:
     drawing: bool,
     cells: tuple[CursorCell, ...],
     anchors: tuple[float, ...] = (),
+    *,
+    caret: bool = True,
   ) -> None:
     """Draw a frame: the caret at *cell*, and the cursors the child declared.
 
-    *cells* may include the caret's own, which has its flower already.
+    *cells* may include the caret's own, which has its flower already, unless
+    the child has hidden the caret and *caret* is false.
     *anchors* is how far across its cell each of *cells* is.
     """
     if cell is None or window_size is None:
@@ -168,7 +179,7 @@ class LocalDrawing:
     self.runtime.update(duration)
     visuals = self.runtime.visuals()
     if drawing:
-      self.flowers.update(cells, duration, caret=cell, anchors=anchors, scrolled=self._scrolled)
+      self.flowers.update(cells, duration, caret=cell if caret else None, anchors=anchors, scrolled=self._scrolled)
     else:
       # Nothing is paired to a cursor any more, so the flowers left
       # behind only have to finish leaving.
@@ -177,7 +188,7 @@ class LocalDrawing:
     visuals = self.flowers.visuals(visuals, active.flower.identifier if active else None)
     self.renderer.render(visuals, cell, duration, viewport=viewport)
     if self.buzz is not None:
-      self.buzz.update(self.runtime.bee, audible=drawing)
+      self.buzz.update(self.runtime.bee, audible=drawing and caret)
 
   @property
   def shown(self) -> bool:

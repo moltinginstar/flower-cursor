@@ -92,6 +92,11 @@ def _apply(drawing: LocalDrawing, events) -> None:
       drawing.move_to(
         CursorCell(int(row), int(column)), float(cell_anchor), int(anchor_id), int(anchor_offset), int(scrolled)
       )
+    elif kind == "anchor":
+      _, row, column, anchor_id, anchor_offset, scrolled = event
+      drawing.anchor_at(CursorCell(int(row), int(column)), int(anchor_id), int(anchor_offset), int(scrolled))
+    elif kind == "caret_gone":
+      drawing.caret_gone()
     elif kind == "screen":
       drawing.screen_reset()
     elif kind == "wither":
@@ -149,6 +154,7 @@ def serve_window(connection: socket.socket, shared: _Shared) -> None:
           bool(message.get("drawing")),
           tuple(CursorCell(int(c[0]), int(c[1])) for c in message.get("cells", ())),
           tuple(float(anchor) for anchor in message.get("anchors", ())),
+          caret=bool(message.get("caret")),
         )
       wire.send(
         connection,

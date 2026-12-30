@@ -63,6 +63,19 @@ def test_every_flower_withers_with_the_focus_and_the_buzz_goes_quiet(drawing) ->
   assert drawing.buzz.heard[-1] is True
 
 
+def test_hiding_the_caret_takes_only_its_own_flower(drawing) -> None:
+  others = set(drawing.flowers.runtimes)
+  drawing.buzz.heard.clear()
+  drawing.caret_gone()
+  for _ in range(90):
+    drawing.anchor_at(CursorCell(20, 0), drawing.renderer.anchor_ids[1])
+    drawing.tick(1 / 60, CursorCell(20, 0), SIZE, True, OTHERS, caret=False)
+  assert drawing.buzz.heard[0] == "mute" and set(drawing.buzz.heard[1:]) == {False}
+  assert drawing.runtime.visuals() == ()
+  assert len(drawing.renderer._placements) == 2
+  assert set(drawing.flowers.runtimes) == others and all(runtime.active for runtime in others)
+
+
 def test_the_anchor_is_where_the_wrapper_says_it_went(drawing) -> None:
   second = drawing.renderer.anchor_ids[1]
   drawing.move_to(CursorCell(5, 99), 0.0, second, 1)

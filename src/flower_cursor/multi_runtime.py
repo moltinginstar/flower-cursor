@@ -13,6 +13,10 @@ and when few enough cursors are left the copies wither on their own.
 An editor usually declares the caret's own cell along with the rest. That
 cursor keeps its place in the pairing but gets no flower here, because the
 window's primary flower is already on it.
+
+An application can also hide the caret and keep its other cursors. The primary
+flower is gone then, so past the limit the first cursor grows one of its own
+and the rest are copies of that.
 """
 
 from __future__ import annotations
@@ -50,7 +54,9 @@ class _Grown:
 
 @dataclass(frozen=True, slots=True)
 class _Copies:
-  """Which primary flower was copied, and the cell and anchor of each copy.
+  """Which flower was copied, and the cell and anchor of each copy.
+
+  *source* is the runtime it grows in, or None if that is the window's primary.
 
   They are numbered under a slot of their own, from the first one to the last
   petal of the withering, so they too keep their placements throughout.
@@ -59,6 +65,12 @@ class _Copies:
   slot: int
   original: int
   places: tuple[tuple[CursorCell, float], ...]
+  source: LayeredRuntime | None = None
+
+  def find(self, primary: tuple[FlowerVisual, ...]) -> FlowerVisual | None:
+    """The flower that was copied, as long as there is anything left of it."""
+    visuals = primary if self.source is None else self.source.visuals()
+    return next((visual for visual in visuals if visual.identifier == self.original), None)
 
   def of(self, flower: FlowerVisual) -> list[FlowerVisual]:
     return [
@@ -162,6 +174,11 @@ class MultiCursorFlowers:
   def degraded(self) -> bool:
     return len(self._extra) > self._limit
 
+  @property
+  def _lead(self) -> _Grown | None:
+    """The first cursor's flower, when it is the one the others are copies of."""
+    return self._grown[0] if self.degraded and self._caret is None else None
+
   def reset(self) -> None:
     self._grown.clear()
     self._retiring.clear()
@@ -176,9 +193,12 @@ class MultiCursorFlowers:
 
   def begin_withering(self) -> None:
     """Wither every extra flower, keeping it drawn until it is gone."""
-    for grown in self._grown:
-      self._retire(grown)
-    self._grown = [None] * len(self._cells)
+    self._retire_from(0)
+
+  def _retire_from(self, first: int) -> None:
+    for index in range(first, len(self._grown)):
+      self._retire(self._grown[index])
+      self._grown[index] = None
 
   def _retire(self, grown: _Grown | None) -> None:
     if grown is not None:
@@ -207,6 +227,8 @@ class MultiCursorFlowers:
   ) -> None:
     """Serve *cells*, in screen order, leaving *caret*'s own to the primary.
 
+    There is no *caret* while the application has it hidden.
+
     *anchors* says where in its cell each of them stands, in the same order,
     and *scrolled* how often the text has scrolled so far.
     """
@@ -218,8 +240,9 @@ class MultiCursorFlowers:
     if self.degraded:
       # The copies take over at the same cells, so these leave the way
       # every other flower leaves rather than blinking out.
-      self.begin_withering()
-      return
+      served = 0 if caret is not None else 1
+      self._retire_from(served)
+      cells = cells[:served]
     builds = _BUILDS_PER_TICK
     for index, cell in enumerate(cells):
       grown = self._grown[index]
@@ -257,7 +280,10 @@ class MultiCursorFlowers:
 
   def _follow(self, cells: tuple[CursorCell, ...]) -> None:
     """Carry each runtime over to where its own cursor went."""
-    if any(self._grown):
+    lead = self._lead
+    if lead is not None and cells:
+      self._grown = [lead, *[None] * (len(cells) - 1)]
+    elif any(self._grown):
       left = dict(enumerate(self._grown))
       self._grown = [None if old is None else left.pop(old) for old in _pair(self._cells, cells)]
       for grown in left.values():
@@ -270,7 +296,8 @@ class MultiCursorFlowers:
     """Renumber *primary*'s visuals and append one set per extra cursor.
 
     *stamp* is the flower the caret is on, which is the one to copy. Without
-    one the caret has gone, and the copies stay on the flower it left.
+    one the caret has gone, and the copies stay on the flower it left until
+    the first cursor has one to copy instead.
 
     Identifiers have to be unique across every runtime because the renderer
     uses them as Kitty placement ids, and each runtime numbers its own
@@ -278,16 +305,21 @@ class MultiCursorFlowers:
     """
     live: set[tuple[int, int]] = set()
     visuals = [self._renumber(_PRIMARY, visual, live) for visual in primary]
-    if stamp is not None:
-      if self.degraded:
-        slot = self._take_slot() if self._copies is None else self._copies.slot
-        places = tuple((cell, self._anchors.get(cell, 0.0)) for cell in self._extra)
-        self._copies = _Copies(slot, stamp, places)
-      elif self._copies is not None:
+    source, copied = None, self._extra
+    if self._lead is not None:
+      source, copied = self._lead.runtime, self._extra[1:]
+      stamp = source.active.flower.identifier
+    if self._copies is not None:
+      fit = not self.degraded and (stamp is not None or self._caret is None)
+      if fit or (stamp is not None and self._copies.source is not source):
         self._let_go(self._copies, primary)
         self._copies = None
+    if stamp is not None and self.degraded:
+      slot = self._take_slot() if self._copies is None else self._copies.slot
+      places = tuple((cell, self._anchors.get(cell, 0.0)) for cell in copied)
+      self._copies = _Copies(slot, stamp, places, source)
     if self._copies is not None:
-      original = next((v for v in primary if v.identifier == self._copies.original), None)
+      original = self._copies.find(primary)
       if original is None:
         self._copies = None
       else:
@@ -307,7 +339,7 @@ class MultiCursorFlowers:
 
   def _let_go(self, copies: _Copies, primary: tuple[FlowerVisual, ...]) -> None:
     """Wither *copies* where they stand, whatever the primary does from here on."""
-    original = next((v for v in primary if v.identifier == copies.original), None)
+    original = copies.find(primary)
     if isinstance(original, LayeredVisual):
       runtime = self._grow().runtime
       runtime.wither_copy(original)

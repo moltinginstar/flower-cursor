@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import select
 import socket
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -208,3 +209,56 @@ def test_a_filled_last_column_is_told_from_the_line_below(window) -> None:
   window.answer(CursorCell(4, 0))
   window.frame()
   assert window.moved[:2] == [4, 0] and window.moved[4] == 0
+
+
+def _hide_the_caret(window) -> None:
+  window.child_writes(b"\x1b[?25l")
+  assert window.native_cursor.poll(time.monotonic() + 1)
+  window._caret_ownership_changed()
+
+
+def test_a_hidden_caret_leaves_the_other_cursors_their_flowers(window) -> None:
+  window.child_writes(marks(1, 2))
+  window.answer(CursorCell(5, 0))
+  window.frame()
+  _hide_the_caret(window)
+  # What they hang on is still planted at the caret, wherever it wanders.
+  assert window.wants_cursor()
+  window.answer(CursorCell(9, 4))
+  frame = window.frame()
+  assert [event[0] for event in frame["ev"]] == ["caret_gone", "anchor"]
+  assert frame["ev"][1][1:3] == [9, 4]
+  assert (frame["drawing"], frame["caret"], frame["cells"]) == (True, False, column(1, 2))
+
+  # A new set is taken in, and so is the end of it; then there is nothing to ask.
+  window.child_writes(CLEAR_ALL + marks(3))
+  window.answer(CursorCell(9, 4))
+  assert window.frame()["cells"] == column(3)
+  window.child_writes(CLEAR_ALL)
+  assert window.wants_cursor()
+  window.answer(CursorCell(9, 4))
+  assert window.frame()["cells"] == ()
+  assert not window.wants_cursor()
+
+  window.child_writes(b"\x1b[?25h")
+  window.answer(CursorCell(9, 4))
+  frame = window.frame()
+  assert frame["caret"] and frame["ev"][-1][0] == "move"
+
+
+def test_cursors_declared_under_a_hidden_caret_get_flowers_too(window) -> None:
+  _hide_the_caret(window)
+  assert not window.wants_cursor()
+  window.child_writes(marks(1, 2))
+  assert window.wants_cursor()
+  window.answer(CursorCell(9, 4))
+  assert window.frame()["cells"] == column(1, 2)
+
+
+def test_nothing_is_drawn_for_a_window_in_the_background_with_its_caret_hidden(window) -> None:
+  window.child_writes(marks(1, 2))
+  window.answer(CursorCell(5, 0))
+  _hide_the_caret(window)
+  window.on_focus(False)
+  frame = window.frame()
+  assert frame["ev"][-1] == ["wither"] and not frame["drawing"] and frame["cells"] == ()

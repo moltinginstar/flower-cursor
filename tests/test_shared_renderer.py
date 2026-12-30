@@ -146,11 +146,11 @@ class Remote:
   def wither(self) -> None:
     self.events.append(["wither"])
 
-  def tick(self, cell, *, drawing=True, cells=(), anchors=()) -> None:
+  def tick(self, cell, *, drawing=True, caret=True, cells=(), anchors=()) -> None:
     events, self.events = self.events, []
     request = {"t": "tick", "ev": events, "d": 1 / 60, "cell": [cell.row, cell.column], "vp": SIZE}
     declared = {"cells": [[each.row, each.column] for each in cells], "anchors": anchors}
-    wire.send(self.connection, {**request, "drawing": drawing, **declared})
+    wire.send(self.connection, {**request, "drawing": drawing, "caret": caret, **declared})
     self.state, graphics = wire.receive(self.connection)
     self.written += graphics
 
@@ -188,6 +188,13 @@ def test_the_renderer_draws_what_this_process_would_have(renderer):
   for _ in range(10):
     remote.tick(cell, cells=others, anchors=(0.5, 0.0))
     local.tick(1 / 60, cell, SIZE, True, others, (0.5, 0.0))
+  # The program hides the caret and keeps its other cursors.
+  remote.events += [["caret_gone"], ["anchor", 9, 3, remote.anchor + 1, 1, 0]]
+  local.caret_gone()
+  local.anchor_at(CursorCell(9, 3), anchor + 1, 1)
+  for _ in range(10):
+    remote.tick(cell, caret=False, cells=others, anchors=(0.5, 0.0))
+    local.tick(1 / 60, cell, SIZE, True, others, (0.5, 0.0), caret=False)
   remote.wither()
   local.wither()
   for _ in range(10):

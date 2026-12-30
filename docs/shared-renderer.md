@@ -68,8 +68,9 @@ renderer → wrapper   {"wants": true, "shown": true, "say": []}  + 5 812 bytes 
 
 Between ticks the wrapper queues events rather than sending them: `move` on a cursor report (the
 cell, where across it the flower roots, the anchor, and how many columns past the anchor the cell
-is), `screen` when the child clears the screen or switches it, `wither` on focus loss or caret
-handover. The renderer applies them in order before the frame. A frame asked for before a screen
+is), `screen` when the child clears the screen or switches it, `wither` on focus loss, `caret_gone`
+when the child has hidden the caret. Only the caret's own flower goes then: while there are other
+cursors, the reports go on as `anchor`, which says where their flowers hang and nothing more. The renderer applies them in order before the frame. A frame asked for before a screen
 reset is not written after it.
 
 `wants` is whether something is still moving, so an unfocused window with a withering to show still

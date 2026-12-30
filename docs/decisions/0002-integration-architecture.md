@@ -127,6 +127,8 @@ integration is needed:
 - an editor may declare the caret's own cell too (Neovim does). It is reported back like the rest,
   but gets no second flower. The caret's position has to be asked for, so a new set is only drawn once a
   position requested after it has arrived; until then the caret could be matched to the wrong cursor
+- hiding the caret (DECTCEM) hides only the caret's flower, because the protocol keeps the other
+  cursors on screen; past 12 they are then copies of the first one's flower
 - while the number of cursors stays the same, flowers follow them in screen order; when some are
   added or removed, the rest are matched, still in order, to whichever cells move them least
 - the protocol's clearing rules (shape 0, ED 2/3/22, reset, screen switch) are the removal events,

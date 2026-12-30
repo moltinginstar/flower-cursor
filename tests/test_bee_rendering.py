@@ -368,12 +368,12 @@ def test_primary_only_bee_survives_independent_copies_transitions_with_unique_id
   cells = (CursorCell(8, 30), CursorCell(8, 40))
   for _ in range(5 * 60):
     runtime.update(1 / 60)
-    extras.update(cells, 1 / 60)
+    extras.update(cells, 1 / 60, caret=A)
   stamp = runtime.active.flower.identifier
   primary_bee = next(v for v in runtime.visuals() if isinstance(v, BeeVisual))
   bee_id = None
   for step in (cells, (*cells, CursorCell(8, 50)), cells, (), (*cells, CursorCell(8, 50))):
-    extras.update(step, 0)
+    extras.update(step, 0, caret=A)
     # A transition leaves the flowers it dropped withering on screen; this
     # test counts what is settled, so let them finish going first.
     extras.visuals(runtime.visuals(), stamp)

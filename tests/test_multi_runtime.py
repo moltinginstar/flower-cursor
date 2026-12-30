@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from flower_cursor.layered import BeeVisual
+from flower_cursor.layered import BeeVisual, LayeredRuntime
 from flower_cursor.lifecycle import CursorCell
 from flower_cursor.multi_runtime import MultiCursorFlowers
 from flower_cursor.runtime import FlowerVisual
 
 MANIFEST = Path("src/flower_cursor/assets/anemone/manifest.json")
+# A caret on none of the cells the program has declared.
+ELSEWHERE = CursorCell(row=50, column=0)
 
 
 def cells(count: int) -> tuple[CursorCell, ...]:
@@ -74,7 +76,7 @@ def test_a_released_identifier_is_reused_rather_than_climbing_forever() -> None:
 
 def test_too_many_cursors_get_copies_of_the_one_flower() -> None:
   flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
-  flowers.update(cells(40), 1 / 60)
+  flowers.update(cells(40), 1 / 60, caret=ELSEWHERE)
   assert flowers.degraded
   primary = FlowerVisual(identifier=7, cell=CursorCell(0, 0), pose=None, asset=None)
   visuals = flowers.visuals((primary,), 7)
@@ -94,7 +96,7 @@ def test_each_flower_and_each_copy_stands_where_its_own_cursor_points() -> None:
   assert [v.cell_anchor for v in sorted(flowers.visuals((), None), key=lambda v: v.cell.row)] == list(anchors)
 
   copied = MultiCursorFlowers(MANIFEST, independent_limit=2)
-  copied.update(cells(3), 1 / 60, anchors=anchors)
+  copied.update(cells(3), 1 / 60, anchors=anchors, caret=ELSEWHERE)
   assert copied.degraded
   primary = FlowerVisual(identifier=7, cell=CursorCell(9, 9), pose=None, asset=None)
   copies = [v for v in copied.visuals((primary,), 7) if v.appearance is not None]
@@ -104,7 +106,7 @@ def test_each_flower_and_each_copy_stands_where_its_own_cursor_points() -> None:
 def test_copies_stop_once_the_cursors_fit_again() -> None:
   flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
   primary = (FlowerVisual(identifier=1, cell=CursorCell(9, 9), pose=None, asset=None),)
-  flowers.update(cells(40), 1 / 60)
+  flowers.update(cells(40), 1 / 60, caret=ELSEWHERE)
   assert sum(visual.appearance is not None for visual in flowers.visuals(primary, 1)) == 40
   settle(flowers, cells(2))
   assert not flowers.degraded
@@ -226,3 +228,62 @@ def test_extras_that_scrolled_away_do_not_come_back_to_the_cell_they_left() -> N
   for _ in range(4):
     flowers.update(marks, 1 / 60, scrolled=1)
   assert not set(serving(flowers).values()) & set(slots.values())
+
+
+def test_past_the_limit_a_hidden_caret_makes_the_first_cursor_the_one_to_copy() -> None:
+  primary = LayeredRuntime(MANIFEST)
+  primary.move_to(CursorCell(20, 0))
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
+
+  def draw(targets, caret, frames=1):
+    for _ in range(frames):
+      primary.update(1 / 60)
+      flowers.update(targets, 1 / 60, caret=caret)
+      drawn = flowers.visuals(primary.visuals(), primary.active.flower.identifier if primary.active else None)
+      assert len({visual.identifier for visual in drawn}) == len(drawn)
+    return drawn
+
+  assert len(draw(cells(4), CursorCell(20, 0), 30)) == 5
+  primary.begin_withering()
+  draw(cells(4), None)
+  (lead,) = flowers.runtimes
+  # The old copies have withered with the flower they were copied from.
+  drawn = draw(cells(4), None, 120)
+  assert sorted((visual.cell.row, visual.appearance is None) for visual in drawn) == [
+    (0, True),
+    (1, False),
+    (2, False),
+    (3, False),
+  ]
+  assert all(visual.pose == lead.active.pose for visual in drawn)
+
+  # More cursors, moved, are still copies of the same one.
+  moved = tuple(CursorCell(cell.row + 1, 5) for cell in cells(6))
+  drawn = draw(moved, None, 120)
+  assert flowers.runtimes == (lead,) and {visual.cell for visual in drawn} == set(moved)
+
+  # Few enough to have their own: the copies go, and the first one's stays.
+  drawn = draw(moved[:2], None, 120)
+  assert flowers.runtimes[0] is lead and len(flowers.runtimes) == 2
+  assert [visual.appearance for visual in drawn] == [None, None]
+
+  # The caret comes back with too many again: copies of the caret's flower.
+  draw(moved, None, 5)
+  primary.move_to(CursorCell(20, 0))
+  drawn = draw(moved, CursorCell(20, 0), 120)
+  assert flowers.runtimes == () and len(drawn) == 7
+  assert all(visual.pose == primary.active.pose for visual in drawn)
+
+
+def test_copies_of_the_first_cursors_flower_wither_with_it() -> None:
+  flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
+  for _ in range(30):
+    flowers.update(cells(4), 1 / 60)
+    assert len(flowers.visuals((), None)) == 4
+  flowers.begin_withering()
+  flowers.advance(0.2)
+  assert len(flowers.visuals((), None)) == 4
+  for _ in range(120):
+    flowers.advance(1 / 60)
+    left = flowers.visuals((), None)
+  assert left == () and not flowers.animating

@@ -197,8 +197,9 @@ class _Window:
     self._shape = self.shape.shape
     self.anchors: tuple[float, ...] = ()
     # An application that draws its own caret hides the terminal's first, and
-    # the flower is the terminal's, so it goes. The flowers on any extra
-    # cursors go with it, although Kitty would have kept drawing those.
+    # the flower is the terminal's, so it goes. Any extra cursors keep theirs:
+    # they are declared and cleared on their own, and Kitty draws them
+    # whether or not the caret is showing.
     self.native_cursor = NativeCursorPolicy()
     self._child_shows_cursor = True
     self.reply_filter = MultiCursorReplyFilter(self.tracker)
@@ -276,7 +277,7 @@ class _Window:
   def before_query(self) -> tuple[bytes, _Question]:
     """Plant an anchor in the same write as the question it goes with."""
     anchor = None
-    if self.link.connected and self.drawing_caret:
+    if self.link.connected and self.focused:
       first, last = self.link.anchor_ids
       anchor = first + self._next_anchor % (last - first + 1)
       self._next_anchor += 1
@@ -334,10 +335,13 @@ class _Window:
     # A reply still in flight when focus was lost, or when the caret was
     # handed to the child, must not call the withering flower back.
     if question.anchor is not None:
-      if self.drawing_caret and self.link.connected:
-        self.link.tell("move", cell.row, cell.column, self.shape.anchor, question.anchor, offset, self._scrolled)
-      else:
+      where = cell.row, cell.column
+      if not self.focused or not self.link.connected:
         self._discard(question.anchor)
+      elif self.caret_is_ours():
+        self.link.tell("move", *where, self.shape.anchor, question.anchor, offset, self._scrolled)
+      else:
+        self.link.tell("anchor", *where, question.anchor, offset, self._scrolled)
     if cell == self.previous:
       return
     self.previous = cell
@@ -377,24 +381,24 @@ class _Window:
     """Leave, or come back, now that the child has taken or dropped the caret.
 
     Handing the caret over is the same departure as losing focus: the
-    flowers wither rather than blink out, the bee goes quiet, and the next
+    flower withers rather than blinks out, the bee goes quiet, and the next
     cursor report after the caret comes back buds a new flower.
     """
     if not self.caret_is_ours():
-      self.link.tell("wither")
+      self.link.tell("caret_gone")
 
   def caret_is_ours(self) -> bool:
     """Whether the caret is still the flower's to draw, or the child's now."""
     return not self.native_cursor.child_draws_caret
 
-  @property
-  def drawing_caret(self) -> bool:
-    """Whether this window is drawing a caret at all: ours, and in view."""
-    return self.focused and self.caret_is_ours()
-
   def wants_cursor(self) -> bool:
-    """Whether anyone here would use the answer to a cursor report."""
-    return self.caret_is_ours() and (self.link.connected or self.log_file is not None)
+    """Whether anyone here would use the answer to a cursor report.
+
+    The extra cursors' flowers hang on what is planted at the caret, hidden or
+    not, and a new set of them, or the end of the last one, is taken in then.
+    """
+    needed = self.caret_is_ours() or self.tracker.cells or self.cells
+    return bool(needed) and (self.link.connected or self.log_file is not None)
 
   def _window_size(self) -> tuple[int, int, int, int]:
     rows, columns, width, height = struct.unpack(
@@ -407,13 +411,14 @@ class _Window:
   def on_tick(self, duration: float) -> None:
     """Ask for the next frame."""
     cell = self.current_cell
-    drawing = self.drawing_caret
+    drawing = self.focused
     self.link.request(
       {
         "d": duration,
         "cell": None if cell is None else [cell.row, cell.column],
         "vp": self._window_size(),
         "drawing": drawing,
+        "caret": self.caret_is_ours(),
         "cells": [[each.row, each.column] for each in self.cells] if drawing else [],
         "anchors": self.anchors if drawing else (),
       },

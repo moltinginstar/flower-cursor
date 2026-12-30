@@ -85,7 +85,7 @@ def test_a_dropped_cursor_keeps_its_flower_until_it_has_withered() -> None:
 def test_degrading_to_copies_withers_the_flowers_it_replaces() -> None:
   flowers = MultiCursorFlowers(MANIFEST, independent_limit=2)
   settle(flowers, cells(2))
-  flowers.update(cells(3), 1 / 60)
+  flowers.update(cells(3), 1 / 60, caret=CursorCell(50, 0))
   assert flowers.degraded
   # The copies come from the primary flower; what is left here is the two
   # independent flowers they replaced, still on their way out.
