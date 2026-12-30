@@ -60,18 +60,19 @@ One is asked for at a time, so a slow frame makes the flower late and never the 
 
 ```
 wrapper → renderer   {"t": "tick", "d": 0.0167, "cell": [12, 4],
-                      "vp": [30, 100, 1600, 990], "drawing": true,
+                      "vp": [30, 100, 1600, 990], "drawing": true, "caret": true,
                       "cells": [[3, 9]], "anchors": [0.0],
-                      "ev": [["move", 12, 4, 0.0, 70001, 0]]}
+                      "ev": [["move", 12, 4, 0.0, 70001, 0, 0]]}
 renderer → wrapper   {"wants": true, "shown": true, "say": []}  + 5 812 bytes of graphics
 ```
 
 Between ticks the wrapper queues events rather than sending them: `move` on a cursor report (the
-cell, where across it the flower roots, the anchor, and how many columns past the anchor the cell
-is), `screen` when the child clears the screen or switches it, `wither` on focus loss, `caret_gone`
-when the child has hidden the caret. Only the caret's own flower goes then: while there are other
-cursors, the reports go on as `anchor`, which says where their flowers hang and nothing more. The renderer applies them in order before the frame. A frame asked for before a screen
-reset is not written after it.
+cell, where across it the flower roots, the anchor, how many columns past the anchor the cell is,
+and how many times the text has scrolled), `screen` when the child clears the screen or switches it,
+`wither` on focus loss, `caret_gone` when the child has hidden the caret. Only the caret's own flower
+goes then: while there are other cursors, the reports go on as `anchor`, which says where their
+flowers hang and nothing more. The renderer applies the events in order before the frame. A frame
+asked for before a screen reset is not written after it.
 
 `wants` is whether something is still moving, so an unfocused window with a withering to show still
 ticks. `shown` is whether a flower stands on the screen, which is when Kitty's own caret is hidden.
@@ -119,20 +120,18 @@ against it.
 
 ## Cost, measured
 
-On an Apple M4 Max with Kitty 0.51.1, 18×38-pixel cells. "Before" is the design this one replaced, where each
-window blended and resized its layers for every frame and typing waited for the frame.
+On an Apple M4 Max with Kitty 0.51.1, 18×38-pixel cells.
 
-| What                                                | Before   | Now     |
-| --------------------------------------------------- | -------- | ------- |
-| Typing delay added, one anemone (median)            | 10.1 ms  | 0.1 ms  |
-| Typing delay added, one dahlia (median)             | 34–37 ms | 0.1 ms  |
-| Frame, one anemone, cursor moving 30 times a second | 20.7 ms  | 7.4 ms  |
-| Frame, one dahlia, cursor moving 30 times a second  | 64.0 ms  | 30.2 ms |
-| Frame, twelve anemones, moving 10 times a second    | 77 ms    | 34 ms   |
-| Idle poppy, renderer and wrapper, share of one core | 7.1%     | 6.7%    |
+| What                                                | Cost    |
+| --------------------------------------------------- | ------- |
+| Typing delay added, one anemone or dahlia (median)  | 0.1 ms  |
+| Frame, one anemone, cursor moving 30 times a second | 7.4 ms  |
+| Frame, one dahlia, cursor moving 30 times a second  | 30.2 ms |
+| Frame, twelve anemones, moving 10 times a second    | 34 ms   |
+| Idle poppy, renderer and wrapper, share of one core | 6.7%    |
 
-Frame figures are median CPU time in the renderer. An idle flower costs about what it did, because it still
-sways at 60 Hz; the saving is while the cursor moves.
+Frame figures are median CPU time in the renderer. An idle flower still costs something because it
+sways at 60 Hz.
 
 A wrapper is 25–31 MB resident whatever the flower. The renderer is 33 MB with the poppy and one window, 36 MB
 with three, and about 35 MB more once it has opened the audio device.

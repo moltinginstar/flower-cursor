@@ -48,8 +48,7 @@ class CursorReportParser:
     """Give up on a held partial and hand it over as ordinary input.
 
     A lone Escape looks like the start of a report, so it is held. Without
-    this the byte would sit here until the next keystroke, which in
-    observe-only mode (where no focus filter holds it first) makes Escape
+    this the byte would sit here until the next keystroke, and Escape would
     look dead in vim or readline.
     """
     pending, self._pending = self._pending, b""

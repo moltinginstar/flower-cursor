@@ -44,7 +44,7 @@ from .shared import runtime_directory
 from .vt_framer import AltScreenChange, CursorVisibility, Event, ScreenErased
 
 # Everything a window is allowed to ask for lives in `settings`; these names
-# are re-exported because the docs and the tests all learned them here.
+# are exported here too, beside the window they configure.
 __all__ = [
   "DEFAULT_MANIFEST",
   "DEFAULT_SPECIES",
