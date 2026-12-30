@@ -1,6 +1,6 @@
 .PHONY: check test lint format
 
-PRETTIER = npx --yes prettier@3.9.9
+PRETTIER = npx --yes prettier@3.10.3
 SHELL_SCRIPTS = install.sh kitty/flower-cursor-shell
 
 check: test lint

@@ -9,18 +9,18 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: uv run ruff check
       - run: uv run ruff format --check
       - run: uv run shfmt --diff install.sh kitty/flower-cursor-shell
-      - run: npx --yes prettier@3.9.9 --check .
+      - run: npx --yes prettier@3.10.3 --check .
 
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       # Only 3.14, which is the floor and the ceiling: `pyproject.toml` asks
       # for it and uv fetches it, so there is no older interpreter to prove
       # anything against.
@@ -32,8 +32,8 @@ jobs:
     # than trusting that a shell script stayed correct.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: configure, reconfigure, then uninstall
         run: |
           set -eu
