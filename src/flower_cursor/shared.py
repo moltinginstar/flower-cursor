@@ -82,7 +82,7 @@ def runtime_directory(environ=os.environ) -> Path | None:
     return None
 
 
-def _private_directory(directory: Path) -> bool:
+def private_directory(directory: Path) -> bool:
   """Make the directory if needed; refuse one another user could write to."""
   try:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -161,7 +161,7 @@ def _greet(connection: socket.socket, recipe: Recipe, deadline: float) -> dict:
 def _connect_shared(
   recipe: Recipe, directory: Path, tag: str | None, deadline: float
 ) -> tuple[socket.socket, dict] | None:
-  if not _private_directory(directory):
+  if not private_directory(directory):
     return None
   tag = build_tag(Path(recipe.manifest)) if tag is None else tag
   path = str(directory / f"{tag}.sock")

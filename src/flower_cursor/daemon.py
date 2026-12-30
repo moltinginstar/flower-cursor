@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, TextIO
 from . import wire
 from .drawing import LocalDrawing, Recipe
 from .lifecycle import CursorCell
-from .shared import PROTOCOL, _private_directory
+from .shared import PROTOCOL, private_directory
 
 if TYPE_CHECKING:
   from .layered import ArtworkCache
@@ -276,7 +276,7 @@ class _Door:
         if self._lock is not None:
           self._lock.close()
           self._lock = None
-        if _private_directory(self._directory):
+        if private_directory(self._directory):
           self.claim()
       elif self._server is None or _identity(self._path) != self._bound:
         self._listen()

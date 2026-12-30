@@ -222,12 +222,24 @@ def test_a_window_the_renderer_cannot_draw_is_refused_not_hung(renderer):
     shared.connect(broken, directory=renderer, tag="test", timeout=2)
 
 
-def test_a_directory_others_can_write_to_is_not_used(tmp_path):
-  directory = tmp_path / "open"
+@pytest.mark.parametrize("mode", [0o700, 0o710, 0o701, 0o770, 0o777], ids=oct)
+def test_only_a_directory_closed_to_everyone_else_is_used(monkeypatch, tmp_path, mode):
+  directory = tmp_path / "chosen"
   directory.mkdir()
-  directory.chmod(0o777)
-  assert shared._connect_shared(RECIPE, directory, "test", time.monotonic() + 1) is None
-  assert list(directory.iterdir()) == []
+  directory.chmod(mode)
+  started = []
+  monkeypatch.setattr(shared, "_spawn", lambda *arguments: started.append(arguments))
+  # The path pytest picks can be too long for a socket, which is a refusal of its own.
+  monkeypatch.setattr(shared, "_SOCKET_PATH_LIMIT", 10_000)
+  assert shared._connect_shared(RECIPE, directory, "test", time.monotonic() + 0.1) is None
+  assert bool(started) == (mode == 0o700)
+
+
+def test_a_link_to_a_directory_is_not_used(tmp_path):
+  (tmp_path / "real").mkdir(mode=0o700)
+  (tmp_path / "link").symlink_to(tmp_path / "real")
+  assert shared.private_directory(tmp_path / "real")
+  assert not shared.private_directory(tmp_path / "link")
 
 
 def test_off_means_a_renderer_per_window(monkeypatch):
