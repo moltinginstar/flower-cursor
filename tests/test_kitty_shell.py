@@ -13,7 +13,7 @@ import pytest
 from flower_cursor.kitty_shell import kitten_executable, shell_command, user_shell
 
 
-def _kitten(tmp_path: Path, relative: str) -> Path:
+def _program(tmp_path: Path, relative: str) -> Path:
   path = tmp_path / relative
   path.parent.mkdir(parents=True, exist_ok=True)
   path.write_text("#!/bin/sh\n")
@@ -22,7 +22,7 @@ def _kitten(tmp_path: Path, relative: str) -> Path:
 
 
 def test_the_shell_comes_from_the_environment(tmp_path: Path) -> None:
-  fish = _kitten(tmp_path, "bin/fish")
+  fish = _program(tmp_path, "bin/fish")
   assert user_shell({"SHELL": str(fish)}) == str(fish)
 
 
@@ -55,11 +55,11 @@ def test_a_missing_shell_variable_falls_back_to_the_password_database() -> None:
 
 def test_the_kitten_is_found_beside_the_kitty_that_launched_us(tmp_path: Path) -> None:
   """Kitty computes it as `dirname(kitty_exe())/kitten`; both layouts count."""
-  macos = _kitten(tmp_path / "app", "Contents/MacOS/kitten")
+  macos = _program(tmp_path / "app", "Contents/MacOS/kitten")
   environ = {"KITTY_INSTALLATION_DIR": str(tmp_path / "app/Contents/Resources/kitty")}
   assert kitten_executable(environ) == str(macos)
 
-  linux = _kitten(tmp_path / "usr", "bin/kitten")
+  linux = _program(tmp_path / "usr", "bin/kitten")
   environ = {"KITTY_INSTALLATION_DIR": str(tmp_path / "usr/lib/kitty")}
   assert kitten_executable(environ) == str(linux)
 
@@ -70,16 +70,18 @@ def test_the_kitten_is_not_invented_when_kitty_is_not_around(tmp_path: Path) -> 
 
 def test_the_shell_is_named_outright_rather_than_guessed(tmp_path: Path) -> None:
   """`--shell .` walks up to kitty.conf's `shell` - which is this wrapper."""
-  kitten = _kitten(tmp_path / "app", "Contents/MacOS/kitten")
+  kitten = _program(tmp_path / "app", "Contents/MacOS/kitten")
+  shell = _program(tmp_path, "zsh")
   command = shell_command(
     {
-      "SHELL": "/bin/zsh",
+      "SHELL": str(shell),
       "KITTY_INSTALLATION_DIR": str(tmp_path / "app/Contents/Resources/kitty"),
     }
   )
-  assert command == [str(kitten), "run-shell", "--shell", "/bin/zsh"]
+  assert command == [str(kitten), "run-shell", "--shell", str(shell)]
 
 
 def test_without_a_kitten_the_users_shell_still_starts(tmp_path: Path) -> None:
   """Integration is lost outside Kitty; the shell itself must not be."""
-  assert shell_command({"SHELL": "/bin/zsh", "PATH": str(tmp_path)}) == ["/bin/zsh", "-l", "-i"]
+  shell = _program(tmp_path, "zsh")
+  assert shell_command({"SHELL": str(shell), "PATH": str(tmp_path)}) == [str(shell), "-l", "-i"]
